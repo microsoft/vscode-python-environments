@@ -48,7 +48,9 @@
         "compile:cjs": "tsc -b ./tsconfig.cjs.json && mve out/cjs/main.js out/cjs/main.cjs",
         "clean": "node -e \"const fs = require('fs'); fs.rmSync('./out', { recursive: true, force: true });\"",
         "check:release": "node ./scripts/check-extension-version.cjs",
-        "test": "npm run test:release && npm run test:package",
+        "prepare:sbom": "node ./scripts/prepare-sbom.cjs",
+        "test": "npm run test:release && npm run test:sbom && npm run test:package",
+        "test:sbom": "node --test ./test/sbom.test.cjs",
         "test:release": "node --test ./test/release-validation.test.cjs",
         "test:package": "node ./scripts/test-package.cjs"
     },

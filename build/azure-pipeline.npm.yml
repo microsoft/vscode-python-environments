@@ -81,6 +81,9 @@ extends:
                 - output: pipelineArtifact
                   targetPath: $(Build.ArtifactStagingDirectory)
                   artifactName: npm-package
+                  sbomBuildComponentPath: $(Agent.TempDirectory)/npm-sbom-components
+                  sbomPackageName: $(NpmSbomPackageName)
+                  sbomPackageVersion: $(NpmSbomPackageVersion)
             steps:
               - checkout: self
                 fetchDepth: 2
@@ -123,6 +126,10 @@ extends:
                   sourceFolder: $(Build.SourcesDirectory)/api
                   contents: '*.tgz'
                   targetFolder: $(Build.ArtifactStagingDirectory)
+
+              - script: npm run prepare:sbom -- --artifact-directory "$(Build.ArtifactStagingDirectory)" --output-directory "$(Agent.TempDirectory)/npm-sbom-components"
+                workingDirectory: $(Build.SourcesDirectory)/api
+                displayName: Prepare packed runtime SBOM inputs
 
       - stage: PublishNPM
         displayName: Publish to NPM
