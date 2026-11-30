@@ -79,7 +79,7 @@ extends:
             templateContext:
               outputs:
                 - output: pipelineArtifact
-                  targetPath: $(Build.ArtifactStagingDirectory)
+                  targetPath: $(Build.ArtifactStagingDirectory)/npm-package
                   artifactName: npm-package
                   sbomBuildComponentPath: $(Agent.TempDirectory)/npm-sbom-components
                   sbomPackageName: $(NpmSbomPackageName)
@@ -125,9 +125,9 @@ extends:
                 inputs:
                   sourceFolder: $(Build.SourcesDirectory)/api
                   contents: '*.tgz'
-                  targetFolder: $(Build.ArtifactStagingDirectory)
+                  targetFolder: $(Build.ArtifactStagingDirectory)/npm-package
 
-              - script: npm run prepare:sbom -- --artifact-directory "$(Build.ArtifactStagingDirectory)" --output-directory "$(Agent.TempDirectory)/npm-sbom-components"
+              - script: npm run prepare:sbom -- --artifact-directory "$(Build.ArtifactStagingDirectory)/npm-package" --output-directory "$(Agent.TempDirectory)/npm-sbom-components"
                 workingDirectory: $(Build.SourcesDirectory)/api
                 displayName: Prepare packed runtime SBOM inputs
 
