@@ -50,7 +50,7 @@ import { showErrorMessage, showInformationMessage, withProgress } from '../../co
 import { findParentIfFile } from '../../features/envCommands';
 import { getProjectFsPathForScope, tryFastPathGet } from '../common/fastPath';
 import { NativePythonFinder } from '../common/nativePythonFinder';
-import { getLatest, shortenVersionString, sortEnvironments } from '../common/utils';
+import { getLatest, isSameInterpreter, shortenVersionString, sortEnvironments } from '../common/utils';
 import { promptInstallPython } from './pythonInstaller';
 import { getDefaultGlobalPython, resolveSystemPythonEnvironmentPath } from './utils';
 import { UvEnvironmentManager } from './uvEnvironmentManager';
@@ -820,8 +820,10 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
         const globals = await (toolExecution && tools?.getEnvironments
             ? tools.getEnvironments('global')
             : this.baseManager.getEnvironments('global'));
+        const previousGlobalEnv = this.globalEnv;
         await this.loadGlobalEnv(globals);
 
+        const previousProjectEnvs = new Map(this.fsPathToEnv);
         this.fsPathToEnv.forEach((_env, key) => {
             if (isCurrent(key)) {
                 this.fsPathToEnv.delete(key);
@@ -890,6 +892,16 @@ export class BuiltInEnvironmentManager implements EnvironmentManager {
                     ) ?? projectEnvs[0];
                 if (found) {
                     this.fsPathToEnv.set(normalizedPath, found);
+                    // A venv created in the project after the last refresh replaces the global fallback
+                    // that get() returned so far, so consumers have to be notified.
+                    const previousEnv = previousProjectEnvs.get(normalizedPath) ?? previousGlobalEnv;
+                    if (!isSameInterpreter(previousEnv, found)) {
+                        events.push(() => {
+                            if (isCurrent(normalizedPath)) {
+                                this._onDidChangeEnvironment.fire({ uri: project.uri, old: previousEnv, new: found });
+                            }
+                        });
+                    }
                 }
             }
         }

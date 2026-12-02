@@ -87,7 +87,7 @@ import { PythonVersionSpecifier } from '../../../common/pythonVersionSpecifier';
 import { getVenvPythonPath } from '../../../common/utils/virtualEnvironment';
 import { getOpenTextDocuments, onDidDeleteFiles, onDidRenameFiles } from '../../../common/workspace.apis';
 import { NativePythonFinder } from '../../common/nativePythonFinder';
-import { sortEnvironments } from '../../common/utils';
+import { isSameInterpreter, sortEnvironments } from '../../common/utils';
 import { resolveSystemPythonEnvironmentPath } from '../utils';
 import { promptInstallPythonDetailed } from '../pythonInstaller';
 import { createWithProgress, hasMinimumPathDepth, isDriveRoot, resolveVenvPythonEnvironmentPath } from '../venvUtils';
@@ -1136,13 +1136,13 @@ export class InlineScriptEnvManager implements EnvironmentManager, Disposable {
 
         for (const [key, previous] of previousByKey) {
             const current = nextByKey.get(key);
-            if (!current || !this.isSameDiscoveredEnvironment(previous, current)) {
+            if (!current || !isSameInterpreter(previous, current)) {
                 changes.push({ kind: EnvironmentChangeKind.remove, environment: previous });
             }
         }
         for (const [key, current] of nextByKey) {
             const previous = previousByKey.get(key);
-            if (!previous || !this.isSameDiscoveredEnvironment(previous, current)) {
+            if (!previous || !isSameInterpreter(previous, current)) {
                 changes.push({ kind: EnvironmentChangeKind.add, environment: current });
             }
         }
@@ -1163,14 +1163,6 @@ export class InlineScriptEnvManager implements EnvironmentManager, Disposable {
 
     private getDiscoveredEnvironmentKey(environment: PythonEnvironment): string {
         return this.getDiscoveryEntryKey(path.basename(environment.sysPrefix));
-    }
-
-    private isSameDiscoveredEnvironment(first: PythonEnvironment, second: PythonEnvironment): boolean {
-        return (
-            first.envId.managerId === second.envId.managerId &&
-            normalizePath(first.environmentPath.fsPath) === normalizePath(second.environmentPath.fsPath) &&
-            first.version === second.version
-        );
     }
 
     private scheduleActivationDiscoveryRetry(): void {
@@ -1261,7 +1253,7 @@ export class InlineScriptEnvManager implements EnvironmentManager, Disposable {
                 ? !this.isSamePersistedAssociation(persistedAssociation, nextPersistedAssociation)
                 : persistedAssociation !== undefined;
             const shouldNotify =
-                (!this.isSameEnvironment(before, environment) &&
+                (!isSameInterpreter(before, environment) &&
                     !this.isSamePersistedAssociation(persistedAssociation, nextPersistedAssociation)) ||
                 (!environment && persistedAssociation !== undefined);
             const hasPendingRehydration = this.pendingRehydrations.has(script.scriptPath);
@@ -1870,7 +1862,7 @@ export class InlineScriptEnvManager implements EnvironmentManager, Disposable {
                 this.cachedAssociationValidatedAt.set(scriptPath, Date.now());
                 this.lastValidatedMetadataIdentities.set(scriptPath, metadataIdentity);
                 this.lastValidatedMetadataIdentityProofs.set(scriptPath, metadataIdentityProven);
-                if (current && this.isSameEnvironment(current, resolved)) {
+                if (current && isSameInterpreter(current, resolved)) {
                     return current;
                 }
                 if (cached.version === resolved.version) {
@@ -2065,7 +2057,7 @@ export class InlineScriptEnvManager implements EnvironmentManager, Disposable {
         this.cachedAssociationValidatedAt.set(scriptPath, Date.now());
         this.lastValidatedMetadataIdentities.set(scriptPath, metadataIdentity);
         this.lastValidatedMetadataIdentityProofs.set(scriptPath, metadataIdentityProven);
-        if (current && this.isSameEnvironment(current, resolved)) {
+        if (current && isSameInterpreter(current, resolved)) {
             return current;
         }
         if (!this.isCurrentAssociationRevision(scriptPath, revision) || this.fsPathToEnv.has(scriptPath)) {
@@ -3380,20 +3372,6 @@ export class InlineScriptEnvManager implements EnvironmentManager, Disposable {
 
     private isCurrentAssociationRevision(scriptPath: string, revision: number): boolean {
         return (this.associationRevisions.get(scriptPath) ?? 0) === revision;
-    }
-
-    private isSameEnvironment(first: PythonEnvironment | undefined, second: PythonEnvironment | undefined): boolean {
-        if (first === second) {
-            return true;
-        }
-        if (!first || !second) {
-            return false;
-        }
-        return (
-            first.envId.managerId === second.envId.managerId &&
-            normalizePath(first.environmentPath.fsPath) === normalizePath(second.environmentPath.fsPath) &&
-            first.version === second.version
-        );
     }
 
     private async selectBaseInterpreter(
