@@ -4,6 +4,7 @@ import { commands, ConfigurationTarget, l10n, window, workspace } from 'vscode';
 import { PythonCommandRunConfiguration, PythonEnvironment, PythonEnvironmentApi } from '../../api';
 import { traceLog, traceVerbose } from '../../common/logging';
 import { PythonVersion } from '../../common/pythonVersion';
+import { normalizePath } from '../../common/utils/pathUtils';
 import { isWindows } from '../../common/utils/platformUtils';
 import { ShellConstants } from '../../features/common/shellConstants';
 import { getDefaultEnvManagerSetting, setDefaultEnvManagerBroken } from '../../features/settings/settingHelpers';
@@ -83,6 +84,24 @@ export function getLatest(collection: PythonEnvironment[]): PythonEnvironment | 
         }
     }
     return latest;
+}
+
+/**
+ * Discovery creates new environment items with random ids on every refresh, so compare what
+ * identifies the interpreter instead.
+ */
+export function isSameInterpreter(a: PythonEnvironment | undefined, b: PythonEnvironment | undefined): boolean {
+    if (a === b) {
+        return true;
+    }
+    if (!a || !b) {
+        return false;
+    }
+    return (
+        a.envId.managerId === b.envId.managerId &&
+        normalizePath(a.environmentPath.fsPath) === normalizePath(b.environmentPath.fsPath) &&
+        a.version === b.version
+    );
 }
 
 export function mergePackages(common: Installable[], installed: string[]): Installable[] {

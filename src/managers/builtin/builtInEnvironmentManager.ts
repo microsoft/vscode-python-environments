@@ -50,7 +50,7 @@ import { showErrorMessage, showInformationMessage, withProgress } from '../../co
 import { findParentIfFile } from '../../features/envCommands';
 import { getProjectFsPathForScope, tryFastPathGet } from '../common/fastPath';
 import { NativePythonFinder } from '../common/nativePythonFinder';
-import { getLatest, shortenVersionString, sortEnvironments } from '../common/utils';
+import { getLatest, isSameInterpreter, shortenVersionString, sortEnvironments } from '../common/utils';
 import { promptInstallPython } from './pythonInstaller';
 import { getDefaultGlobalPython, resolveSystemPythonEnvironmentPath } from './utils';
 import { UvEnvironmentManager } from './uvEnvironmentManager';
@@ -74,18 +74,6 @@ import {
     setVenvForWorkspace,
     setVenvForWorkspaces,
 } from './venvUtils';
-
-/**
- * Discovery creates new environment items with random ids on every refresh, so compare what
- * identifies the interpreter instead.
- */
-function isSameInterpreter(a: PythonEnvironment | undefined, b: PythonEnvironment): boolean {
-    return (
-        a?.envId.managerId === b.envId.managerId &&
-        normalizePath(a.environmentPath.fsPath) === normalizePath(b.environmentPath.fsPath) &&
-        a.version === b.version
-    );
-}
 
 export class BuiltInEnvironmentManager implements EnvironmentManager {
     readonly capabilities: Capabilities<EnvironmentManagerCapability> = {
