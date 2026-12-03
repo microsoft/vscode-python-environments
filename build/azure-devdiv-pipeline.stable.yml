@@ -33,6 +33,9 @@ variables:
     value: '22.21.1'
   - name: AZURE_ARTIFACTS_FEED
     value: 'https://devdiv.pkgs.visualstudio.com/DevDiv/_packaging/Pylance_PublicPackages/npm/registry/'
+  # Workaround for agent 5.283.1 failing 1ESHostedPoolValidation with Node24HandlerData.
+  - name: AGENT_RESTRICT_EOL_NODE_VERSIONS
+    value: true
 
 parameters:
   - name: publishExtension
