@@ -15,7 +15,7 @@ resources:
     - repository: templates
       type: github
       name: microsoft/pylance-eng
-      ref: refs/heads/main
+      ref: refs/heads/source-analysis-pool-object
       endpoint: Github-Pylance
     - repository: translations
       type: github
@@ -97,5 +97,8 @@ extends:
     ghCreateTag: true
     ghCreateRelease: true
     ghReleaseAddChangeLog: true
-    sourceAnalysisPool: VSEng-MicroBuildVSStable
+    sourceAnalysisPool:
+      name: AzurePipelines-EO
+      image: 1ESPT-Windows2022
+      os: windows
     pullLocalization: true
