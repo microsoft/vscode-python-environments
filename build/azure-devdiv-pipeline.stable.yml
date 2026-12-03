@@ -93,5 +93,8 @@ extends:
     ghCreateRelease: true
     ghReleaseAddChangeLog: true
     validationNotifyUsers: plseng@microsoft.com
-    sourceAnalysisPool: VSEng-MicroBuildVSStable
+    sourceAnalysisPool:
+      name: AzurePipelines-EO
+      image: 1ESPT-Windows2022
+      os: windows
     pullLocalization: true
