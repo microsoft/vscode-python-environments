@@ -31,12 +31,14 @@ back to an odd pre-release version.
 
 ## Publish on release day
 
-1. Run the stable Azure Pipelines build defined by
-   `build/azure-pipeline.stable.yml`.
-2. Select the prepared release branch, for example `release/1.38.0`.
-3. Set the **Publish Extension** parameter to `true`.
-4. Monitor the build until publishing completes.
-5. Verify that the extension is available in the Marketplace and that the
+1. The DevDiv stable pipeline defined by
+   `build/azure-devdiv-pipeline.stable.yml` runs automatically whenever a
+   `release/*` branch is updated, for example `release/1.38.0`. Its
+   **Publish Extension** parameter defaults to `true`. To publish manually,
+   queue the pipeline from the release branch.
+2. Complete the pipeline's required approvals and monitor the build until
+   publishing completes.
+3. Verify that the extension is available in the Marketplace and that the
    corresponding GitHub tag and release were created. The stable pipeline
    automatically generates and publishes the GitHub release notes.
 
@@ -51,8 +53,8 @@ release `1.38.1` from `release/1.38.0`; do not create a
 2. Run `npm i` to update `package-lock.json`.
 3. Create and merge a pull request against the existing release branch, for
    example `release/1.38.0`.
-4. On release day, run the stable Azure Pipelines build from that release
-   branch with **Publish Extension** set to `true`.
+4. Merging that pull request starts the DevDiv stable pipeline from the
+   release branch. Complete its approvals and monitor publishing.
 5. Verify the Marketplace publication and the automatically generated GitHub
    tag and release notes for the point release.
 
@@ -61,9 +63,6 @@ remain on the odd minor version for the current pre-release development cycle.
 
 ## Python environment tools dependency
 
-The branch named in the stable pipeline's `DownloadPipelineArtifact` step, such
-as `refs/heads/release/2026.12`, belongs to the external Python environment
-tools build. It is separate from this repository's `release/1.<even minor>.0`
-branch. Before a stable release, verify that the configured tools branch is the
-one intended for that release; update it in a separate pull request when the
-tools release changes.
+The DevDiv pipelines do not bundle the Python environment tools (PET) binary.
+At runtime, the extension uses the PET binary shipped with the Python
+extension.
