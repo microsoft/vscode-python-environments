@@ -98,6 +98,7 @@ suite('NewDjangoProject', () => {
 
         const projectFolder = path.join(tmpDir, 'mysite_project');
         assert.ok(result);
+        assert.ok('uri' in result);
         assert.strictEqual(result.name, 'mysite');
         assert.strictEqual(result.uri.scheme, 'file');
         assert.strictEqual(result.uri.fsPath, Uri.file(projectFolder).fsPath);
@@ -190,6 +191,7 @@ suite('NewDjangoProject', () => {
         assert.ok(validateInput);
         assert.notStrictEqual(validateInput('1bad'), null);
         assert.ok(result);
+        assert.ok('uri' in result);
         assert.strictEqual(result.name, 'prompted');
         assert.strictEqual(result.uri.scheme, 'file');
         assert.strictEqual(result.uri.fsPath, Uri.file(path.join(tmpDir, 'prompted_project')).fsPath);
