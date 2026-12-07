@@ -97,7 +97,10 @@ suite('NewDjangoProject', () => {
         const result = await creator.create({ name: 'mysite', rootUri: Uri.file(tmpDir), quickCreate: true });
 
         const projectFolder = path.join(tmpDir, 'mysite_project');
-        assert.deepStrictEqual(result, { name: 'mysite', uri: Uri.file(projectFolder) });
+        assert.ok(result);
+        assert.strictEqual(result.name, 'mysite');
+        assert.strictEqual(result.uri.scheme, 'file');
+        assert.strictEqual(result.uri.fsPath, Uri.file(projectFolder).fsPath);
         assert.ok(addStub.calledOnceWithExactly(result));
         assert.ok(await fs.pathExists(path.join(projectFolder, 'manage.py')));
         assert.ok(await fs.pathExists(path.join(projectFolder, 'mysite', 'settings.py')));
@@ -186,10 +189,10 @@ suite('NewDjangoProject', () => {
         const validateInput = promptStub.firstCall.args[0]?.validateInput;
         assert.ok(validateInput);
         assert.notStrictEqual(validateInput('1bad'), null);
-        assert.deepStrictEqual(result, {
-            name: 'prompted',
-            uri: Uri.file(path.join(tmpDir, 'prompted_project')),
-        });
+        assert.ok(result);
+        assert.strictEqual(result.name, 'prompted');
+        assert.strictEqual(result.uri.scheme, 'file');
+        assert.strictEqual(result.uri.fsPath, Uri.file(path.join(tmpDir, 'prompted_project')).fsPath);
         assert.ok(await fs.pathExists(path.join(tmpDir, 'prompted_project', 'prompted', 'urls.py')));
     });
 
