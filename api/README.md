@@ -60,6 +60,21 @@ for optional manager methods or guarantee compatibility with future breaking rel
 Compatibility errors use `vscode.l10n.t()`; the npm package does not configure the
 consuming extension's localization bundles, so untranslated messages fall back to English.
 
+## Release SBOM
+
+The npm pipeline generates its SBOM from the packed package's name and version.
+After packing, `npm run prepare:sbom` stages the packed manifest and an offline,
+runtime-only projection of `api/package-lock.json` for 1ES component detection.
+The preparation verifies dependency declarations, locked versions, integrity data,
+and runtime lock entries before and after pruning build-only packages, then checks
+the complete retained dependency graph using npm's SBOM generator.
+Bundled or linked dependencies require explicit SBOM handling and fail preparation.
+The original tarball and its SBOM file-hash inventory are not changed.
+
+Run `npm run test:sbom` for offline preparation checks. Changes to the 1ES output
+configuration also require a non-publishing pipeline run to verify the generated
+SPDX identity, dependency inventory, and tarball hashes.
+
 ## Manager capabilities
 
 Capabilities report general manager support without invoking an operation:
