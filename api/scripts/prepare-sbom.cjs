@@ -8,7 +8,7 @@ const { execFileSync } = require('node:child_process');
 const { parseArgs } = require('node:util');
 
 /**
- * Stages the packed manifest and its exact runtime lock graph for component detection.
+ * Stages dependency declarations and the packed package's exact runtime lock graph for component detection.
  * The output directory must be empty; npm only operates offline and never executes package scripts.
  */
 function prepareSbom(artifactDirectory, lockfilePath, outputDirectory, npmCli) {
@@ -91,6 +91,10 @@ function prepareSbom(artifactDirectory, lockfilePath, outputDirectory, npmCli) {
     }
     // Validate the full retained graph, without omit selectors that can hide shared transitive dependencies.
     npm(['sbom', '--package-lock-only', '--sbom-format=spdx', '--include=dev', '--include=optional', '--include=peer']);
+    // The npm manifest detector registers name/version as another component; the lockfile detector only needs declarations.
+    delete runtimeManifest.name;
+    delete runtimeManifest.version;
+    fs.writeFileSync(path.join(outputDirectory, 'package.json'), JSON.stringify(runtimeManifest, null, 2));
     return manifest;
 }
 

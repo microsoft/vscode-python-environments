@@ -63,11 +63,14 @@ consuming extension's localization bundles, so untranslated messages fall back t
 ## Release SBOM
 
 The npm pipeline generates its SBOM from the packed package's name and version.
-After packing, `npm run prepare:sbom` stages the packed manifest and an offline,
+After packing, `npm run prepare:sbom` stages the dependency declarations and an offline,
 runtime-only projection of `api/package-lock.json` for 1ES component detection.
 The preparation verifies dependency declarations, locked versions, integrity data,
 and runtime lock entries before and after pruning build-only packages, then checks
 the complete retained dependency graph using npm's SBOM generator.
+After validation, it removes the staged manifest's name and version so component
+detection does not register the product again as its own dependency. The lockfile
+identity is retained, and the pipeline supplies the SBOM root identity separately.
 Bundled or linked dependencies require explicit SBOM handling and fail preparation.
 The original tarball and its SBOM file-hash inventory are not changed.
 

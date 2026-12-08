@@ -24,7 +24,7 @@ function pack(f, manifest) {
     execFileSync('tar', ['-czf', path.join(f.artifactDirectory, 'package.tgz'), '-C', f.directory, 'package']);
 }
 
-test('packed runtime lock retains transitive, shared, optional and peer versions but excludes build tools', (t) => {
+test('packed runtime lock retains dependencies without build tools or a duplicate product component', (t) => {
     const f = fixture(t);
     const manifest = {
         name: '@example/api',
@@ -76,6 +76,10 @@ test('packed runtime lock retains transitive, shared, optional and peer versions
         assert.equal(runtimeLock.packages[location].integrity, lock.packages[location].integrity);
     }
     const staged = JSON.parse(fs.readFileSync(path.join(output, 'package.json')));
+    assert.equal(staged.name, undefined);
+    assert.equal(staged.version, undefined);
+    assert.equal(runtimeLock.name, manifest.name);
+    assert.equal(runtimeLock.version, manifest.version);
     assert.equal(staged.devDependencies, undefined);
     assert.equal(staged.scripts, undefined);
     assert.deepEqual(staged.dependencies, manifest.dependencies);
