@@ -23,7 +23,7 @@ on:
       with:
         ref: ${{ github.workflow_sha }}
         persist-credentials: false
-        sparse-checkout: .github/scripts
+        sparse-checkout: .github/workflows/shared
     - name: Check issue eligibility and prepare content
       id: eligibility
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -33,7 +33,7 @@ on:
         script: |
           const fs = require('node:fs');
           const path = require('node:path');
-          const { inspectIssue } = require(path.resolve('.github', 'scripts', 'issue-moderation.cjs'));
+          const { inspectIssue } = require(path.resolve('.github', 'workflows', 'shared', 'issue-moderation.cjs'));
           const { reason, snapshot, report } = await inspectIssue({
             github,
             context,
@@ -95,6 +95,13 @@ pre-agent-steps:
       path: /tmp/gh-aw/agent/issue-review
 
 safe-outputs:
+  github-token: ${{ secrets.GITHUB_TOKEN }}
+  report-missing-tool:
+    create-issue: false # Never open automatic missing-tool tracking issues.
+  report-missing-data:
+    create-issue: false # Never open automatic missing-data tracking issues.
+  report-incomplete:
+    create-issue: false # Never open automatic "[incomplete]" tracking issues.
   report-failed-jobs: false
   report-failure-as-issue: false
   threat-detection:
@@ -122,7 +129,7 @@ safe-outputs:
           with:
             ref: ${{ github.workflow_sha }}
             persist-credentials: false
-            sparse-checkout: .github/scripts
+            sparse-checkout: .github/workflows/shared
         - name: Download trusted pre-inference fingerprint
           uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
           with:
@@ -137,18 +144,22 @@ safe-outputs:
             script: |
               const fs = require('node:fs');
               const path = require('node:path');
-              const { applyModeration } = require(path.resolve('.github', 'scripts', 'issue-moderation.cjs'));
+              const { applyModeration } = require(path.resolve('.github', 'workflows', 'shared', 'issue-moderation.cjs'));
               const result = await applyModeration({
                 github,
                 context,
                 issueNumber: process.env.ISSUE_NUMBER,
                 output: JSON.parse(fs.readFileSync(process.env.GH_AW_AGENT_OUTPUT, 'utf8')),
                 snapshot: fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'issue-moderation-input', 'snapshot.txt'), 'utf8'),
+                replies: {
+                  unrelated: "Thanks for reaching out! This tracker is for bugs and feature requests about the Python Environments extension for VS Code. This report appears unrelated, so we're closing it for now. If we misunderstood, please leave a comment so a maintainer can review it.",
+                  'needs-info': 'Thanks for reaching out! Could you fill out the issue template in this issue? A little more information would help us investigate and better understand how to help.',
+                },
                 staged: process.env.GH_AW_SAFE_OUTPUTS_STAGED === 'true',
               });
               core.setOutput('status', result.status);
               if (result.url) core.setOutput('url', result.url);
-              await core.summary.addRaw(result.reason).addRaw(result.body || '').write();
+              await core.summary.addRaw(result.reason, true).addEOL().addRaw(result.body || '').write();
   noop:
     report-as-issue: false
 
@@ -156,6 +167,8 @@ timeout-minutes: 10
 max-turns: 20
 max-ai-credits: 500
 max-daily-ai-credits: 10000
+source: microsoft/pytools-team-internal/agentic-workflows/issue-moderation/vscode-python-environments@a35c876c6d82568bc6df1d70865cc5acb75ee576
+source-sha: "a35c876c6d82568bc6df1d70865cc5acb75ee576"
 ---
 
 # Independent issue moderation
@@ -265,8 +278,9 @@ than reviewing only flags. Missed events or failures need manual retry/review;
 no scheduled recovery or historical backlog processing is added.
 
 Copilot inference uses `copilot-requests: write`; repository/organization policy
-and billing must permit it. Edit this source and regenerate its committed lock
-with gh-aw v1.2.2 and the pinned runtime:
+and billing must permit it. This workflow is installed from a shared gh-aw
+package; change the package source rather than this copy, then reinstall it and
+regenerate the committed lock with gh-aw v1.2.2 and the pinned runtime:
 
 ```
 gh aw compile issue-moderation --action-mode action --action-tag 53d0749e19424a918acd82b4d140264ce48f2f14

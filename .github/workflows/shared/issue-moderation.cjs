@@ -9,13 +9,10 @@ const triageEvents = new Set([
     'labeled', 'unlabeled', 'assigned', 'unassigned', 'reopened', 'closed', 'locked', 'unlocked', 'renamed',
     'milestoned', 'demilestoned', 'pinned', 'unpinned', 'added_to_project', 'removed_from_project',
     'moved_columns_in_project', 'connected', 'disconnected', 'marked_as_duplicate', 'unmarked_as_duplicate',
+    // A transfer fires `issues.opened` in the destination repository; a person moving the issue is triage.
+    'transferred',
 ]);
-const replies = {
-    unrelated:
-        "Thanks for reaching out! This tracker is for bugs and feature requests about the Python Environments extension for VS Code. This report appears unrelated, so we're closing it for now. If we misunderstood, please leave a comment so a maintainer can review it.",
-    'needs-info':
-        'Thanks for reaching out! Could you fill out the issue template in this issue? A little more information would help us investigate and better understand how to help.',
-};
+const replyKinds = ['unrelated', 'needs-info'];
 
 function isHuman(actor) {
     return actor?.type !== 'Bot';
@@ -106,9 +103,14 @@ async function inspectIssue({ github, context, issueNumber, ownCommentId }) {
  * Apply one independent content classification to the selected issue only.
  * Useful/uncertain reports cause no writes. Missing details get a fixed request
  * and local info-needed; only clear unrelated content gets a polite closure.
+ * `replies` holds the repository's fixed `unrelated` and `needs-info` texts from
+ * its reviewed workflow; model output never supplies text, labels, or targets.
  * Central labels and assignments are preserved. Staged mode performs no writes.
  */
-async function applyModeration({ github, context, issueNumber, output, snapshot, staged = false }) {
+async function applyModeration({ github, context, issueNumber, output, snapshot, replies, staged = false }) {
+    if (!replyKinds.every((kind) => typeof replies?.[kind] === 'string' && replies[kind].trim())) {
+        throw new Error('Fixed unrelated and needs-info replies are required.');
+    }
     const items = Array.isArray(output?.items) ? output.items.filter((item) => item?.type === 'moderation_action') : [];
     if (items.length !== 1 || !['unrelated', 'needs-info', 'relevant'].includes(items[0].classification)) {
         throw new Error('Exactly one valid moderation classification is required.');

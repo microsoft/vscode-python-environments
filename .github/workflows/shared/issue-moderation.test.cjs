@@ -8,6 +8,13 @@ const { inspectIssue, applyModeration, clearInfoNeededOnEdit } = require('./issu
 const human = { id: 7, login: 'reporter', type: 'User' };
 const automation = { login: 'github-actions[bot]', type: 'Bot' };
 const central = { login: 'vs-code-engineering[bot]', type: 'Bot' };
+// The Python Environments replies; each consuming repository's workflow passes its own fixed texts.
+const replies = {
+    unrelated:
+        "Thanks for reaching out! This tracker is for bugs and feature requests about the Python Environments extension for VS Code. This report appears unrelated, so we're closing it for now. If we misunderstood, please leave a comment so a maintainer can review it.",
+    'needs-info':
+        'Thanks for reaching out! Could you fill out the issue template in this issue? A little more information would help us investigate and better understand how to help.',
+};
 
 async function fixture() {
     const issue = {
@@ -77,7 +84,7 @@ async function fixture() {
         },
     };
     const f = {
-        github, context, issue, events, comments, writes, descriptionEdit, warnings, waits, issueNumber: 42,
+        github, context, issue, events, comments, writes, descriptionEdit, warnings, waits, replies, issueNumber: 42,
         core: { warning: (message) => warnings.push(message) },
         wait: async (milliseconds) => { waits.push(milliseconds); },
     };
@@ -249,9 +256,9 @@ test('unverifiable current labels or assignments do not permit unchecked moderat
     }
 });
 
-test('human pins, projects, links and duplicate decisions block moderation while bot changes remain neutral', async () => {
+test('human pins, projects, links, duplicate decisions and transfers block moderation while bot changes remain neutral', async () => {
     for (const event of ['pinned', 'unpinned', 'added_to_project', 'removed_from_project', 'moved_columns_in_project',
-        'connected', 'disconnected', 'marked_as_duplicate', 'unmarked_as_duplicate']) {
+        'connected', 'disconnected', 'marked_as_duplicate', 'unmarked_as_duplicate', 'transferred']) {
         for (const actor of [human, central]) {
             const f = await fixture();
             f.events.push({ event, actor });
@@ -388,6 +395,25 @@ test('staged mode previews actions without changing issues, and normal reports r
         assert.equal(result.status, 'skipped');
         if (classification !== 'relevant') assert.match(result.reason, /Staged preview/);
         assert.equal(f.writes.length, 0);
+    }
+});
+
+test('each repository publishes only its own fixed replies, and missing replies fail before any access', async () => {
+    const custom = {
+        unrelated: 'This tracker is for Python Environment Tools; closing this unrelated report.',
+        'needs-info': 'Could you share the steps to reproduce and the PET version?',
+    };
+    for (const classification of ['unrelated', 'needs-info']) {
+        const f = await fixture();
+        await applyModeration({ ...f, replies: custom, output: output(classification) });
+        assert.ok(f.writes[0].body.startsWith(`${custom[classification]}\n`));
+        assert.doesNotMatch(f.writes[0].body, /Python Environments extension|fill out the issue template/);
+    }
+    for (const invalid of [undefined, {}, { ...custom, unrelated: ' ' }, { ...custom, 'needs-info': 42 }]) {
+        const f = await fixture();
+        f.github.rest.issues.get = async () => { throw new Error('Read before validating replies'); };
+        await assert.rejects(applyModeration({ ...f, replies: invalid, output: output('relevant') }), /replies are required/);
+        assert.deepEqual(f.writes, []);
     }
 });
 
