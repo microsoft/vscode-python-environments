@@ -76,6 +76,7 @@ Use this to scaffold a brand new Python project with the correct structure and f
 3. Choose a template type:
    - **Package**: A structured Python package with `pyproject.toml`, tests folder, and package directory
    - **Script**: A simple standalone Python file using PEP 723 inline metadata
+   - **Django**: A minimal Django project with `manage.py`, settings, URL, and ASGI/WSGI modules
 4. Enter a name for your project.
 5. If you're creating a package, choose whether to create a virtual environment.
 
@@ -94,6 +95,24 @@ my_package_project/
 └── tests/                  # Test directory
     └── __init__.py
 ```
+
+#### Django template structure
+
+When you create a Django project named `mysite`, the extension generates:
+
+```
+mysite_project/
+├── manage.py
+├── requirements.txt        # Lists django; install it in the project's environment
+└── mysite/                 # The project package
+    ├── __init__.py
+    ├── asgi.py
+    ├── settings.py         # Includes a freshly generated SECRET_KEY
+    ├── urls.py
+    └── wsgi.py
+```
+
+The project name must be a valid Python identifier and cannot be a Python keyword, `django`, or `test`. The extension does not create a virtual environment for Django projects; create one and run `pip install -r requirements.txt` before `python manage.py runserver`.
 
 #### Script template
 
