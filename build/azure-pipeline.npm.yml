@@ -58,6 +58,8 @@ extends:
       networkIsolationPolicy: Preferred,GitHub,NodeTool
     sdl:
       sourceAnalysisPool: VSEng-MicroBuildVSStable
+      eslint:
+        nodeVersion: '24.x'
       codeSignValidation:
         enabled: true
       sbom:
