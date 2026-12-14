@@ -4,7 +4,7 @@
 import * as assert from 'assert';
 import { promises as fs } from 'fs';
 import * as os from 'os';
-import * as path from 'path';
+import path from 'path';
 import * as sinon from 'sinon';
 import { CancellationError, Disposable, EventEmitter, LogOutputChannel, RelativePattern, Terminal, Uri } from 'vscode';
 import {
@@ -22,13 +22,45 @@ import { InternalPackageManager } from '../../../managers/common/registeredManag
 import {
     PackageWatcherTerminalActivation,
     registerPackageWatchers as registerPackageWatchersCore,
-    watchPackageChangesForEnvironment,
+    watchPackageChangesForEnvironment as watchPackageChangesForEnvironmentCore,
     withPackageWatchersPaused,
 } from '../../../managers/common/packageWatcher';
+
+interface Deferred<T> {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return { promise, resolve, reject };
+}
+
+async function assertNoUnhandledRejections(operation: () => Promise<void>): Promise<void> {
+    const unhandled: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+        unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandledRejection);
+    try {
+        await operation();
+        await Promise.resolve();
+        assert.deepStrictEqual(unhandled, [], 'Expected no unhandled promise rejections');
+    } finally {
+        process.off('unhandledRejection', onUnhandledRejection);
+    }
+}
 
 suite('Package Watcher', () => {
     let sandbox: sinon.SinonSandbox;
     let createFileSystemWatcherStub: sinon.SinonStub;
+    let pathExistsStub: sinon.SinonStub;
     let mockLogOutputChannel: Partial<LogOutputChannel>;
     let terminalActivationChanges: EventEmitter<{
         terminal: Terminal;
@@ -37,6 +69,7 @@ suite('Package Watcher', () => {
     }>;
     let mockTerminalActivation: PackageWatcherTerminalActivation;
     let registrations: Disposable[];
+    let testDisposables: Disposable[];
 
     function registerPackageWatchers(...args: Parameters<typeof registerPackageWatchersCore>): Disposable {
         const disposable = registerPackageWatchersCore(...args);
@@ -44,9 +77,18 @@ suite('Package Watcher', () => {
         return disposable;
     }
 
+    function watchPackageChangesForEnvironment(
+        ...args: Parameters<typeof watchPackageChangesForEnvironmentCore>
+    ): Disposable {
+        const disposable = watchPackageChangesForEnvironmentCore(...args);
+        testDisposables.push(disposable);
+        return disposable;
+    }
+
     setup(() => {
         sandbox = sinon.createSandbox();
         registrations = [];
+        testDisposables = [];
         mockLogOutputChannel = {
             error: sandbox.stub(),
             warn: sandbox.stub(),
@@ -54,7 +96,7 @@ suite('Package Watcher', () => {
             debug: sandbox.stub(),
         };
         createFileSystemWatcherStub = sandbox.stub(workspaceApis, 'createFileSystemWatcher');
-        sandbox.stub(workspaceFsApis, 'pathExists').resolves(true);
+        pathExistsStub = sandbox.stub(workspaceFsApis, 'pathExists').resolves(true);
         sandbox.stub(workspaceApis, 'getConfiguration').returns({
             get: (_key: string, defaultValue?: unknown) => defaultValue ?? true,
         } as ReturnType<typeof workspaceApis.getConfiguration>);
@@ -68,6 +110,7 @@ suite('Package Watcher', () => {
 
     teardown(() => {
         registrations.forEach((registration) => registration.dispose());
+        testDisposables.forEach((disposable) => disposable.dispose());
         terminalActivationChanges.dispose();
         sandbox.restore();
     });
@@ -98,6 +141,7 @@ suite('Package Watcher', () => {
         const onDidCreateEmitter = new EventEmitter<Uri>();
         const onDidDeleteEmitter = new EventEmitter<Uri>();
         const onDidChangeEmitter = new EventEmitter<Uri>();
+        testDisposables.push(onDidCreateEmitter, onDidDeleteEmitter, onDidChangeEmitter);
 
         return {
             onDidCreate: onDidCreateEmitter.event,
@@ -554,25 +598,777 @@ suite('Package Watcher', () => {
             clock.restore();
         });
 
-        test('should debounce multiple rapid file events', () => {
-            const mockWatcher = createMockWatcher();
-            createFileSystemWatcherStub.returns(mockWatcher);
+        test('should debounce multiple rapid file events', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const defaultWatcher = createMockWatcher();
+                const customWatcher = createMockWatcher();
+                createFileSystemWatcherStub.onFirstCall().returns(defaultWatcher);
+                createFileSystemWatcherStub.onSecondCall().returns(customWatcher);
 
-            const env = createMockEnvironment();
+                const env = createMockEnvironment({ sysPrefix: path.resolve('debounce-env') });
+                const packageManager = createMockPackageManager();
+                (packageManager as PackageManager).getPackageWatchTargets = () => [
+                    new RelativePattern(path.join(env.sysPrefix, 'conda-meta'), '**/*.json'),
+                ];
+
+                watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                defaultWatcher._createEmitter.fire(Uri.file(path.join(env.sysPrefix, 'pkg.dist-info')));
+                await clock.tickAsync(200);
+                customWatcher._changeEmitter.fire(Uri.file(path.join(env.sysPrefix, 'conda-meta', 'pkg.json')));
+                await clock.tickAsync(200);
+                defaultWatcher._deleteEmitter.fire(Uri.file(path.join(env.sysPrefix, 'pkg.dist-info', 'METADATA')));
+
+                await clock.tickAsync(499);
+                assert.strictEqual(
+                    (packageManager.refresh as sinon.SinonStub).callCount,
+                    0,
+                    'Should not refresh before 500ms has elapsed after the final event',
+                );
+
+                await clock.tickAsync(1);
+                assert.strictEqual(
+                    (packageManager.refresh as sinon.SinonStub).callCount,
+                    1,
+                    'Should refresh exactly once after the 500ms debounce window',
+                );
+
+                customWatcher._changeEmitter.fire(Uri.file(path.join(env.sysPrefix, 'conda-meta', 'pkg2.json')));
+                await clock.tickAsync(499);
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1);
+
+                await clock.tickAsync(1);
+                assert.strictEqual(
+                    (packageManager.refresh as sinon.SinonStub).callCount,
+                    2,
+                    'Should trigger a second refresh for a subsequent burst',
+                );
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should fall back to absolute sysPrefix when executable is empty', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const mockWatcher = createMockWatcher();
+                createFileSystemWatcherStub.returns(mockWatcher);
+
+                const sysPrefix = path.resolve('empty-executable-env');
+                const env = createMockEnvironment({
+                    sysPrefix,
+                    execInfo: { run: { executable: '' } },
+                });
+                const packageManager = createMockPackageManager();
+                const uriFileSpy = sandbox.spy(Uri, 'file');
+
+                watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                mockWatcher._changeEmitter.fire(Uri.file(path.join(sysPrefix, 'pkg.dist-info')));
+                await clock.tickAsync(500);
+
+                assert.strictEqual(pathExistsStub.callCount, 1);
+                assert.strictEqual(
+                    (pathExistsStub.firstCall.args[0] as Uri).fsPath,
+                    Uri.file(sysPrefix).fsPath,
+                    'Should check sysPrefix when executable is empty',
+                );
+                assert.ok(!uriFileSpy.calledWith(''), 'Should never pass an empty string to Uri.file');
+                sinon.assert.calledOnceWithExactly(packageManager.refresh as sinon.SinonStub, env);
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should fall back to absolute sysPrefix when executable is a bare command', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const mockWatcher = createMockWatcher();
+                createFileSystemWatcherStub.returns(mockWatcher);
+
+                const sysPrefix = path.resolve('conda-env');
+                const env = createMockEnvironment({
+                    sysPrefix,
+                    execInfo: { run: { executable: 'conda' } },
+                });
+                const packageManager = createMockPackageManager();
+                const uriFileSpy = sandbox.spy(Uri, 'file');
+
+                watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                mockWatcher._changeEmitter.fire(Uri.file(path.join(sysPrefix, 'conda-meta', 'pkg.json')));
+                await clock.tickAsync(500);
+
+                assert.strictEqual(pathExistsStub.callCount, 1);
+                assert.strictEqual(
+                    (pathExistsStub.firstCall.args[0] as Uri).fsPath,
+                    Uri.file(sysPrefix).fsPath,
+                    'Should check sysPrefix when executable is a bare command',
+                );
+                assert.ok(!uriFileSpy.calledWith('conda'), 'Should never pass a bare command to Uri.file');
+                sinon.assert.calledOnceWithExactly(packageManager.refresh as sinon.SinonStub, env);
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should retry missing sysPrefix up to 60 times and reset retries on reappearance', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const mockWatcher = createMockWatcher();
+                createFileSystemWatcherStub.returns(mockWatcher);
+
+                const sysPrefix = path.resolve('transient-sysprefix-env');
+                const env = createMockEnvironment({
+                    sysPrefix,
+                    execInfo: { run: { executable: 'conda' } },
+                });
+                const packageManager = createMockPackageManager();
+
+                pathExistsStub.resolves(false);
+                pathExistsStub.onCall(3).resolves(true);
+
+                watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                mockWatcher._deleteEmitter.fire(Uri.file(path.join(sysPrefix, 'conda-meta', 'pkg.json')));
+                await clock.tickAsync(2_000);
+
+                assert.strictEqual(pathExistsStub.callCount, 4);
+                assert.strictEqual(
+                    (pathExistsStub.firstCall.args[0] as Uri).fsPath,
+                    Uri.file(sysPrefix).fsPath,
+                );
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1);
+
+                // Disappear again and verify retry counter reset to allow a full 60 retries after initial check.
+                mockWatcher._deleteEmitter.fire(Uri.file(path.join(sysPrefix, 'conda-meta', 'pkg2.json')));
+                await clock.tickAsync(35_000);
+
+                assert.strictEqual(
+                    pathExistsStub.callCount,
+                    4 + 61,
+                    'Should perform 1 initial check plus 60 retries after reappearance reset',
+                );
+                await clock.tickAsync(10_000);
+                assert.strictEqual(pathExistsStub.callCount, 65, 'Should stop retrying after 60 retries');
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1);
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should stop retrying after 60 retries when an absolute executable stays missing and refresh on later reappearance', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const mockWatcher = createMockWatcher();
+                createFileSystemWatcherStub.returns(mockWatcher);
+                pathExistsStub.resolves(false);
+
+                const sysPrefix = path.resolve('missing-exec-env');
+                const executable = path.join(sysPrefix, 'bin', 'python');
+                const env = createMockEnvironment({
+                    sysPrefix,
+                    execInfo: { run: { executable } },
+                });
+                const packageManager = createMockPackageManager();
+
+                watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                mockWatcher._deleteEmitter.fire(Uri.file(path.join(sysPrefix, 'pkg.dist-info')));
+                await clock.tickAsync(30_500);
+
+                assert.strictEqual(
+                    pathExistsStub.callCount,
+                    61,
+                    'Should perform 1 initial check plus 60 retries at 500ms intervals',
+                );
+                assert.strictEqual((pathExistsStub.firstCall.args[0] as Uri).fsPath, Uri.file(executable).fsPath);
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 0);
+
+                await clock.tickAsync(10_000);
+                assert.strictEqual(pathExistsStub.callCount, 61, 'Should not schedule additional retries past limit');
+
+                pathExistsStub.resolves(true);
+                mockWatcher._createEmitter.fire(Uri.file(path.join(sysPrefix, 'pkg.dist-info')));
+                await clock.tickAsync(500);
+
+                assert.strictEqual(pathExistsStub.callCount, 62);
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1);
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should handle Windows drive-rooted, UNC, and drive-relative executable paths', async () => {
+            const clock = sandbox.useFakeTimers();
+            const win32IsAbsolute = path.win32.isAbsolute.bind(path.win32);
+            sandbox.stub(path, 'isAbsolute').callsFake(win32IsAbsolute);
+            try {
+                const cases = [
+                    {
+                        label: 'drive-rooted executable',
+                        executable: 'C:\\Users\\test\\env\\Scripts\\python.exe',
+                        sysPrefix: 'C:\\Users\\test\\env',
+                        expectedCheckPath: 'C:\\Users\\test\\env\\Scripts\\python.exe',
+                    },
+                    {
+                        label: 'UNC executable',
+                        executable: '\\\\server\\share\\env\\Scripts\\python.exe',
+                        sysPrefix: '\\\\server\\share\\env',
+                        expectedCheckPath: '\\\\server\\share\\env\\Scripts\\python.exe',
+                    },
+                    {
+                        label: 'drive-relative executable falls back to absolute sysPrefix',
+                        executable: 'C:relative\\python.exe',
+                        sysPrefix: 'C:\\Users\\test\\env',
+                        expectedCheckPath: 'C:\\Users\\test\\env',
+                    },
+                ];
+
+                for (const testCase of cases) {
+                    pathExistsStub.resetHistory();
+                    const mockWatcher = createMockWatcher();
+                    createFileSystemWatcherStub.returns(mockWatcher);
+
+                    const env = createMockEnvironment({
+                        sysPrefix: testCase.sysPrefix,
+                        execInfo: { run: { executable: testCase.executable } },
+                    });
+                    const packageManager = createMockPackageManager();
+
+                    const disposable = watchPackageChangesForEnvironment(
+                        env,
+                        packageManager as PackageManager,
+                        mockLogOutputChannel as LogOutputChannel,
+                    );
+
+                    mockWatcher._changeEmitter.fire(Uri.file(testCase.sysPrefix));
+                    await clock.tickAsync(500);
+
+                    assert.strictEqual(pathExistsStub.callCount, 1, testCase.label);
+                    assert.strictEqual(
+                        (pathExistsStub.firstCall.args[0] as Uri).fsPath,
+                        Uri.file(testCase.expectedCheckPath).fsPath,
+                        testCase.label,
+                    );
+                    assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1, testCase.label);
+                    disposable.dispose();
+                }
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should handle POSIX absolute and relative executable paths', async () => {
+            const clock = sandbox.useFakeTimers();
+            const posixIsAbsolute = path.posix.isAbsolute.bind(path.posix);
+            sandbox.stub(path, 'isAbsolute').callsFake(posixIsAbsolute);
+            try {
+                const cases = [
+                    {
+                        label: 'POSIX absolute executable',
+                        executable: '/home/test/env/bin/python',
+                        sysPrefix: '/home/test/env',
+                        expectedCheckPath: '/home/test/env/bin/python',
+                    },
+                    {
+                        label: 'POSIX relative executable falls back to absolute sysPrefix',
+                        executable: 'bin/python',
+                        sysPrefix: '/home/test/env',
+                        expectedCheckPath: '/home/test/env',
+                    },
+                ];
+
+                for (const testCase of cases) {
+                    pathExistsStub.resetHistory();
+                    const mockWatcher = createMockWatcher();
+                    createFileSystemWatcherStub.returns(mockWatcher);
+
+                    const env = createMockEnvironment({
+                        sysPrefix: testCase.sysPrefix,
+                        execInfo: { run: { executable: testCase.executable } },
+                    });
+                    const packageManager = createMockPackageManager();
+
+                    const disposable = watchPackageChangesForEnvironment(
+                        env,
+                        packageManager as PackageManager,
+                        mockLogOutputChannel as LogOutputChannel,
+                    );
+
+                    mockWatcher._changeEmitter.fire(Uri.file(testCase.sysPrefix));
+                    await clock.tickAsync(500);
+
+                    assert.strictEqual(pathExistsStub.callCount, 1, testCase.label);
+                    assert.strictEqual(
+                        (pathExistsStub.firstCall.args[0] as Uri).fsPath,
+                        Uri.file(testCase.expectedCheckPath).fsPath,
+                        testCase.label,
+                    );
+                    assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1, testCase.label);
+                    disposable.dispose();
+                }
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should skip refresh and retries for broken environments with empty or absent executable', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const brokenEnvs = [
+                    createMockEnvironment({
+                        sysPrefix: path.resolve('broken-empty-exec'),
+                        error: 'Broken virtual environment',
+                        execInfo: { run: { executable: '' } },
+                    }),
+                    createMockEnvironment({
+                        sysPrefix: path.resolve('broken-absent-exec'),
+                        error: 'Broken virtual environment',
+                        execInfo: undefined as unknown as PythonEnvironment['execInfo'],
+                    }),
+                ];
+
+                for (const env of brokenEnvs) {
+                    pathExistsStub.resetHistory();
+                    (mockLogOutputChannel.debug as sinon.SinonStub).resetHistory();
+                    const mockWatcher = createMockWatcher();
+                    createFileSystemWatcherStub.returns(mockWatcher);
+                    const packageManager = createMockPackageManager();
+
+                    const disposable = watchPackageChangesForEnvironment(
+                        env,
+                        packageManager as PackageManager,
+                        mockLogOutputChannel as LogOutputChannel,
+                    );
+
+                    mockWatcher._changeEmitter.fire(Uri.file(env.sysPrefix));
+                    await clock.tickAsync(5_000);
+
+                    assert.strictEqual(pathExistsStub.callCount, 0, 'Should not call pathExists for broken env');
+                    assert.strictEqual(
+                        (packageManager.refresh as sinon.SinonStub).callCount,
+                        0,
+                        'Should not refresh broken env without executable',
+                    );
+                    assert.ok((mockLogOutputChannel.debug as sinon.SinonStub).called);
+                    disposable.dispose();
+                }
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should not suppress refresh when environment has error and nonempty bare command executable', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const mockWatcher = createMockWatcher();
+                createFileSystemWatcherStub.returns(mockWatcher);
+
+                const sysPrefix = path.resolve('error-bare-cmd-env');
+                const env = createMockEnvironment({
+                    sysPrefix,
+                    error: 'Environment reported a warning',
+                    execInfo: { run: { executable: 'conda' } },
+                });
+                const packageManager = createMockPackageManager();
+
+                watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                mockWatcher._changeEmitter.fire(Uri.file(sysPrefix));
+                await clock.tickAsync(500);
+
+                assert.strictEqual(pathExistsStub.callCount, 1);
+                assert.strictEqual((pathExistsStub.firstCall.args[0] as Uri).fsPath, Uri.file(sysPrefix).fsPath);
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1);
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should refresh once per burst without pathExists when neither path is absolute and a provider target exists', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const mockWatcher = createMockWatcher();
+                createFileSystemWatcherStub.returns(mockWatcher);
+
+                const customTargetBase = path.resolve('provider-only-target');
+                const env = createMockEnvironment({
+                    sysPrefix: '',
+                    execInfo: { run: { executable: 'python' } },
+                });
+                const packageManager = createMockPackageManager();
+                (packageManager as PackageManager).getPackageWatchTargets = () => [
+                    new RelativePattern(customTargetBase, '**/*.json'),
+                ];
+                const uriFileSpy = sandbox.spy(Uri, 'file');
+
+                watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                const eventUri = Uri.file(path.join(customTargetBase, 'pkg.json'));
+                uriFileSpy.resetHistory();
+
+                mockWatcher._createEmitter.fire(eventUri);
+                mockWatcher._changeEmitter.fire(eventUri);
+                await clock.tickAsync(500);
+
+                assert.strictEqual(pathExistsStub.callCount, 0, 'Should not call pathExists');
+                assert.strictEqual(uriFileSpy.callCount, 0, 'Should not pass relative or empty paths to Uri.file');
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1);
+
+                mockWatcher._changeEmitter.fire(eventUri);
+                await clock.tickAsync(500);
+
+                assert.strictEqual(pathExistsStub.callCount, 0);
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 2);
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should return an inert disposable when neither path is usable and there are no watch targets', () => {
+            const env = createMockEnvironment({
+                sysPrefix: '',
+                execInfo: { run: { executable: '' } },
+            });
             const packageManager = createMockPackageManager();
 
-            watchPackageChangesForEnvironment(
+            const disposable = watchPackageChangesForEnvironment(
                 env,
                 packageManager as PackageManager,
                 mockLogOutputChannel as LogOutputChannel,
             );
 
-            // Verify watcher is created with event handlers for debouncing.
-            assert.strictEqual(
-                createFileSystemWatcherStub.callCount,
-                1,
-                'Should create watcher with debounced event handlers',
-            );
+            assert.strictEqual(createFileSystemWatcherStub.callCount, 0);
+            assert.doesNotThrow(() => {
+                disposable.dispose();
+                disposable.dispose();
+            });
+        });
+
+        test('should log and not retry when pathExists throws', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const mockWatcher = createMockWatcher();
+                createFileSystemWatcherStub.returns(mockWatcher);
+                pathExistsStub.rejects(new Error('EACCES: permission denied'));
+
+                const env = createMockEnvironment();
+                const packageManager = createMockPackageManager();
+
+                watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                mockWatcher._changeEmitter.fire(Uri.file(path.resolve('pkg.dist-info')));
+                await clock.tickAsync(5_000);
+
+                assert.strictEqual(pathExistsStub.callCount, 1, 'Should not retry after pathExists error');
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 0);
+                assert.strictEqual((mockLogOutputChannel.error as sinon.SinonStub).callCount, 1);
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should log warning and keep default watcher when getPackageWatchTargets throws', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const defaultWatcher = createMockWatcher();
+                createFileSystemWatcherStub.returns(defaultWatcher);
+
+                const env = createMockEnvironment({ sysPrefix: path.resolve('throwing-provider-env') });
+                const packageManager = createMockPackageManager();
+                const getTargetsStub = sandbox.stub().throws(new Error('provider target lookup failed'));
+                (packageManager as PackageManager).getPackageWatchTargets = getTargetsStub;
+
+                watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                assert.strictEqual(getTargetsStub.callCount, 1);
+                assert.strictEqual((mockLogOutputChannel.warn as sinon.SinonStub).callCount, 1);
+                assert.strictEqual(createFileSystemWatcherStub.callCount, 1);
+
+                defaultWatcher._changeEmitter.fire(Uri.file(env.sysPrefix));
+                await clock.tickAsync(500);
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1);
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should log warning and keep default watcher when getPackageWatchTargets iterable throws', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const defaultWatcher = createMockWatcher();
+                createFileSystemWatcherStub.returns(defaultWatcher);
+
+                const env = createMockEnvironment({ sysPrefix: path.resolve('throwing-iterable-env') });
+                const packageManager = createMockPackageManager();
+                (packageManager as PackageManager).getPackageWatchTargets = () =>
+                    ({
+                        *[Symbol.iterator]() {
+                            yield new RelativePattern(env.sysPrefix, '**/*.json');
+                            throw new Error('iterable failed mid-iteration');
+                        },
+                    }) as unknown as RelativePattern[];
+
+                watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                assert.strictEqual((mockLogOutputChannel.warn as sinon.SinonStub).callCount, 1);
+                assert.strictEqual(createFileSystemWatcherStub.callCount, 1);
+
+                defaultWatcher._changeEmitter.fire(Uri.file(env.sysPrefix));
+                await clock.tickAsync(500);
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1);
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should keep earlier watcher active when creating a later watcher target fails', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const firstWatcher = createMockWatcher();
+                createFileSystemWatcherStub.onFirstCall().returns(firstWatcher);
+                createFileSystemWatcherStub.onSecondCall().throws(new Error('watcher creation failed'));
+
+                const env = createMockEnvironment({ sysPrefix: path.resolve('partial-target-env') });
+                const packageManager = createMockPackageManager();
+                (packageManager as PackageManager).getPackageWatchTargets = () => [
+                    new RelativePattern(path.join(env.sysPrefix, 'conda-meta'), '**/*.json'),
+                ];
+
+                const disposable = watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                assert.strictEqual((mockLogOutputChannel.warn as sinon.SinonStub).callCount, 1);
+                assert.ok((firstWatcher.dispose as sinon.SinonStub).notCalled);
+
+                firstWatcher._changeEmitter.fire(Uri.file(env.sysPrefix));
+                await clock.tickAsync(500);
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1);
+
+                disposable.dispose();
+                disposable.dispose();
+                sinon.assert.calledOnce(firstWatcher.dispose as sinon.SinonStub);
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should dispose partial resources for a failing listener without affecting earlier watchers', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const firstWatcher = createMockWatcher();
+                const changeSubscription = { dispose: sandbox.stub().throws(new Error('listener dispose failed')) };
+                const createSubscription = { dispose: sandbox.stub() };
+                const failingWatcher = {
+                    onDidChange: sandbox.stub().returns(changeSubscription),
+                    onDidCreate: sandbox.stub().returns(createSubscription),
+                    onDidDelete: sandbox.stub().throws(new Error('onDidDelete registration failed')),
+                    dispose: sandbox.stub(),
+                };
+                createFileSystemWatcherStub.onFirstCall().returns(firstWatcher);
+                createFileSystemWatcherStub.onSecondCall().returns(failingWatcher);
+
+                const env = createMockEnvironment({ sysPrefix: path.resolve('partial-listener-env') });
+                const packageManager = createMockPackageManager();
+                (packageManager as PackageManager).getPackageWatchTargets = () => [
+                    new RelativePattern(path.join(env.sysPrefix, 'conda-meta'), '**/*.json'),
+                ];
+
+                const disposable = watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                sinon.assert.calledOnce(failingWatcher.dispose);
+                sinon.assert.calledOnce(changeSubscription.dispose);
+                sinon.assert.calledOnce(createSubscription.dispose);
+                assert.ok((mockLogOutputChannel.warn as sinon.SinonStub).called);
+                assert.ok((firstWatcher.dispose as sinon.SinonStub).notCalled);
+
+                firstWatcher._changeEmitter.fire(Uri.file(env.sysPrefix));
+                await clock.tickAsync(500);
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1);
+
+                disposable.dispose();
+                sinon.assert.calledOnce(firstWatcher.dispose as sinon.SinonStub);
+            } finally {
+                clock.restore();
+            }
+        });
+
+        for (const existsResult of [true, false]) {
+            test(`should not refresh or schedule retries when disposed while pathExists is pending and resolves ${existsResult}`, async () => {
+                const clock = sandbox.useFakeTimers();
+                try {
+                    const mockWatcher = createMockWatcher();
+                    createFileSystemWatcherStub.returns(mockWatcher);
+                    const pendingCheck = createDeferred<boolean>();
+                    pathExistsStub.returns(pendingCheck.promise);
+
+                    const env = createMockEnvironment();
+                    const packageManager = createMockPackageManager();
+                    const resolvePackageManager = sandbox.stub().returns(packageManager);
+
+                    const disposable = watchPackageChangesForEnvironment(
+                        env,
+                        packageManager as PackageManager,
+                        mockLogOutputChannel as LogOutputChannel,
+                        resolvePackageManager,
+                    );
+
+                    mockWatcher._changeEmitter.fire(Uri.file(path.resolve('pkg.dist-info')));
+                    await clock.tickAsync(500);
+                    assert.strictEqual(pathExistsStub.callCount, 1);
+
+                    disposable.dispose();
+                    pendingCheck.resolve(existsResult);
+                    await clock.tickAsync(5_000);
+
+                    assert.strictEqual(resolvePackageManager.callCount, 0);
+                    assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 0);
+                    assert.strictEqual(pathExistsStub.callCount, 1, 'Should not schedule any retry after disposal');
+                } finally {
+                    clock.restore();
+                }
+            });
+        }
+
+        test('should allow an already-started refresh to finish cleanly when disposed', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                const mockWatcher = createMockWatcher();
+                createFileSystemWatcherStub.returns(mockWatcher);
+
+                const env = createMockEnvironment();
+                const pendingRefresh = createDeferred<void>();
+                const packageManager: Partial<PackageManager> = {
+                    refresh: sandbox.stub().returns(pendingRefresh.promise),
+                };
+
+                const disposable = watchPackageChangesForEnvironment(
+                    env,
+                    packageManager as PackageManager,
+                    mockLogOutputChannel as LogOutputChannel,
+                );
+
+                mockWatcher._changeEmitter.fire(Uri.file(path.resolve('pkg.dist-info')));
+                await clock.tickAsync(500);
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1);
+
+                disposable.dispose();
+                pendingRefresh.resolve();
+                await clock.tickAsync(0);
+
+                mockWatcher._changeEmitter.fire(Uri.file(path.resolve('pkg2.dist-info')));
+                await clock.tickAsync(1_000);
+                assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 1);
+                assert.strictEqual((mockLogOutputChannel.error as sinon.SinonStub).callCount, 0);
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should log error without unhandled rejection when resolvePackageManager throws', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                await assertNoUnhandledRejections(async () => {
+                    const mockWatcher = createMockWatcher();
+                    createFileSystemWatcherStub.returns(mockWatcher);
+
+                    const env = createMockEnvironment();
+                    const packageManager = createMockPackageManager();
+                    const resolvePackageManager = sandbox.stub().throws(new Error('resolver failed'));
+
+                    watchPackageChangesForEnvironment(
+                        env,
+                        packageManager as PackageManager,
+                        mockLogOutputChannel as LogOutputChannel,
+                        resolvePackageManager,
+                    );
+
+                    mockWatcher._changeEmitter.fire(Uri.file(path.resolve('pkg.dist-info')));
+                    await clock.tickAsync(500);
+
+                    assert.strictEqual((packageManager.refresh as sinon.SinonStub).callCount, 0);
+                    assert.strictEqual((mockLogOutputChannel.error as sinon.SinonStub).callCount, 1);
+                });
+            } finally {
+                clock.restore();
+            }
+        });
+
+        test('should log error without unhandled rejection when packageManager.refresh rejects', async () => {
+            const clock = sandbox.useFakeTimers();
+            try {
+                await assertNoUnhandledRejections(async () => {
+                    const mockWatcher = createMockWatcher();
+                    createFileSystemWatcherStub.returns(mockWatcher);
+
+                    const env = createMockEnvironment();
+                    const packageManager: Partial<PackageManager> = {
+                        refresh: sandbox.stub().rejects(new Error('refresh failed')),
+                    };
+
+                    watchPackageChangesForEnvironment(
+                        env,
+                        packageManager as PackageManager,
+                        mockLogOutputChannel as LogOutputChannel,
+                    );
+
+                    mockWatcher._changeEmitter.fire(Uri.file(path.resolve('pkg.dist-info')));
+                    await clock.tickAsync(500);
+
+                    assert.strictEqual((mockLogOutputChannel.error as sinon.SinonStub).callCount, 1);
+                });
+            } finally {
+                clock.restore();
+            }
         });
 
         test('should dispose watchers when disposable is disposed', () => {

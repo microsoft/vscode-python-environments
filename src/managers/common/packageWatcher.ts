@@ -51,7 +51,35 @@ export interface PackageWatcherTerminalActivation {
     }>;
 }
 
-const MAX_MISSING_EXECUTABLE_REFRESH_RETRIES = 60;
+const MAX_MISSING_TARGET_REFRESH_RETRIES = 60;
+
+function formatError(ex: unknown): string {
+    return ex instanceof Error ? ex.message : String(ex);
+}
+
+function isAbsolutePath(candidate: string | undefined): candidate is string {
+    return typeof candidate === 'string' && candidate.length > 0 && path.isAbsolute(candidate);
+}
+
+function getExistenceCheckPath(executable: string | undefined, sysPrefix: string | undefined): string | undefined {
+    if (isAbsolutePath(executable)) {
+        return executable;
+    }
+    if (isAbsolutePath(sysPrefix)) {
+        return sysPrefix;
+    }
+    return undefined;
+}
+
+function disposeResources(disposables: Iterable<Disposable>, log: LogOutputChannel, envId: string): void {
+    for (const disposable of disposables) {
+        try {
+            disposable?.dispose();
+        } catch (ex) {
+            log.warn(`Failed to dispose package watcher resource for environment ${envId}: ${formatError(ex)}`);
+        }
+    }
+}
 
 /**
  * Derives the file system watch targets for a given Python environment.
@@ -93,73 +121,180 @@ export function watchPackageChangesForEnvironment(
     log: LogOutputChannel,
     resolvePackageManager: () => PackageManager | undefined = () => packageManager,
 ): Disposable {
-    const watchTargets = [
-        ...getDefaultPackageWatchTargets(env),
-        ...(packageManager.getPackageWatchTargets?.(env) ?? []),
-    ];
-    if (watchTargets.length === 0) {
-        log.debug(`No watch targets for environment ${env.envId.id}`);
-        return new Disposable(() => undefined);
-    }
+    const ownedDisposables: Disposable[] = [];
+    let disposed = false;
 
-    let missingExecutableRefreshRetries = 0;
-    const debouncedRefresh = createSimpleDebounce(500, () => {
-        void (async () => {
-            try {
-                if (!(await pathExists(Uri.file(env.execInfo.run.executable)))) {
-                    if (missingExecutableRefreshRetries < MAX_MISSING_EXECUTABLE_REFRESH_RETRIES) {
-                        missingExecutableRefreshRetries += 1;
-                        debouncedRefresh.trigger();
+    try {
+        const defaultTargets = getDefaultPackageWatchTargets(env);
+        let providerTargets: RelativePattern[] = [];
+        try {
+            const rawTargets = packageManager?.getPackageWatchTargets?.(env);
+            if (rawTargets) {
+                providerTargets = [...rawTargets];
+            }
+        } catch (ex) {
+            log.warn(
+                `Failed to get package watch targets for environment ${env.envId.id}: ${formatError(ex)}`,
+            );
+        }
+
+        const watchTargets = [...defaultTargets, ...providerTargets];
+        if (watchTargets.length === 0) {
+            log.debug(`No watch targets for environment ${env.envId.id}`);
+            return new Disposable(() => undefined);
+        }
+
+        let missingTargetRefreshRetries = 0;
+        const debouncedRefresh = createSimpleDebounce(500, () => {
+            void (async () => {
+                try {
+                    if (disposed) {
+                        return;
+                    }
+
+                    const executable = env.execInfo?.run?.executable;
+                    if (Boolean(env.error) && !executable) {
+                        missingTargetRefreshRetries = 0;
+                        log.debug(
+                            `Package change detected for broken environment ${env.envId.id} without an executable. Skipping package refresh.`,
+                        );
+                        return;
+                    }
+
+                    const checkPath = getExistenceCheckPath(executable, env.sysPrefix);
+                    if (checkPath) {
+                        let exists: boolean;
+                        try {
+                            exists = await pathExists(Uri.file(checkPath));
+                        } catch (ex) {
+                            missingTargetRefreshRetries = 0;
+                            log.error(
+                                `Failed to check existence of ${checkPath} for environment ${env.envId.id}: ${formatError(ex)}`,
+                            );
+                            return;
+                        }
+
+                        if (disposed) {
+                            return;
+                        }
+
+                        if (!exists) {
+                            if (missingTargetRefreshRetries < MAX_MISSING_TARGET_REFRESH_RETRIES) {
+                                missingTargetRefreshRetries += 1;
+                                debouncedRefresh.trigger();
+                            } else {
+                                log.debug(
+                                    `Package change detected for environment ${env.envId.id}, but ${checkPath} did not reappear. Skipping package refresh.`,
+                                );
+                            }
+                            return;
+                        }
                     } else {
                         log.debug(
-                            `Package change detected for environment ${env.envId.id}, but its executable did not reappear. Skipping package refresh.`,
+                            `Package change detected for environment ${env.envId.id}, but no absolute executable or sysPrefix is available for an existence check. Proceeding with package refresh.`,
                         );
                     }
-                    return;
+
+                    missingTargetRefreshRetries = 0;
+
+                    if (disposed) {
+                        return;
+                    }
+
+                    let currentPackageManager: PackageManager | undefined;
+                    try {
+                        currentPackageManager = resolvePackageManager();
+                    } catch (ex) {
+                        log.error(
+                            `Failed to resolve package manager for environment ${env.envId.id}: ${formatError(ex)}`,
+                        );
+                        return;
+                    }
+
+                    if (disposed) {
+                        return;
+                    }
+
+                    if (!currentPackageManager) {
+                        log.debug(`No current package manager found for environment ${env.envId.id}`);
+                        return;
+                    }
+
+                    log.debug(`Package change detected for environment ${env.envId.id}, refreshing packages.`);
+                    try {
+                        await currentPackageManager.refresh(env);
+                    } catch (ex) {
+                        log.error(
+                            `Failed to refresh packages for environment ${env.envId.id}: ${formatError(ex)}`,
+                        );
+                    }
+                } catch (ex) {
+                    log.error(
+                        `Unexpected error handling package change for environment ${env.envId.id}: ${formatError(ex)}`,
+                    );
                 }
-            } catch (ex) {
-                log.error(
-                    `Failed to check the executable for environment ${env.envId.id}: ${ex instanceof Error ? ex.message : String(ex)}`,
-                );
-                return;
-            }
+            })();
+        });
+        ownedDisposables.push(debouncedRefresh);
 
-            missingExecutableRefreshRetries = 0;
-            log.debug(`Package change detected for environment ${env.envId.id}, refreshing packages.`);
-            const currentPackageManager = resolvePackageManager();
-            if (!currentPackageManager) {
-                log.debug(`No current package manager found for environment ${env.envId.id}`);
+        const trigger = () => {
+            if (disposed) {
                 return;
             }
+            debouncedRefresh.trigger();
+        };
+
+        let attachedTargetCount = 0;
+        for (const target of watchTargets) {
+            const targetDisposables: Disposable[] = [];
+            let targetPattern: string | undefined;
             try {
-                await currentPackageManager.refresh(env);
-            } catch (ex) {
-                log.error(
-                    `Failed to refresh packages for environment ${env.envId.id}: ${ex instanceof Error ? ex.message : String(ex)}`,
+                targetPattern = target?.pattern;
+                const watcher = createFileSystemWatcher(
+                    target,
+                    false, // ignoreCreateEvents
+                    false, // ignoreChangeEvents
+                    false, // ignoreDeleteEvents
                 );
+                targetDisposables.push(watcher);
+                targetDisposables.push(watcher.onDidChange(trigger));
+                targetDisposables.push(watcher.onDidCreate(trigger));
+                targetDisposables.push(watcher.onDidDelete(trigger));
+            } catch (ex) {
+                disposeResources(targetDisposables.reverse(), log, env.envId.id);
+                log.warn(
+                    `Failed to create package watcher for environment ${env.envId.id} at ${targetPattern ?? 'unknown'}: ${formatError(ex)}`,
+                );
+                continue;
             }
-        })();
-    });
-    const disposables: Disposable[] = [debouncedRefresh];
-    const trigger = debouncedRefresh.trigger.bind(debouncedRefresh);
 
-    for (const target of watchTargets) {
-        const watcher = createFileSystemWatcher(
-            target,
-            false, // ignoreCreateEvents
-            false, // ignoreChangeEvents
-            false, // ignoreDeleteEvents
-        );
-        log.debug(`Watching for package changes in environment ${env.envId.id} at ${target.pattern}`);
-        disposables.push(
-            watcher,
-            watcher.onDidChange(trigger),
-            watcher.onDidCreate(trigger),
-            watcher.onDidDelete(trigger),
-        );
+            ownedDisposables.push(...targetDisposables);
+            attachedTargetCount += 1;
+            log.debug(`Watching for package changes in environment ${env.envId.id} at ${targetPattern ?? 'unknown'}`);
+        }
+
+        if (attachedTargetCount === 0) {
+            disposed = true;
+            disposeResources(ownedDisposables, log, env.envId.id);
+            ownedDisposables.length = 0;
+            return new Disposable(() => undefined);
+        }
+
+        return new Disposable(() => {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
+            disposeResources(ownedDisposables, log, env.envId.id);
+            ownedDisposables.length = 0;
+        });
+    } catch (ex) {
+        disposed = true;
+        disposeResources(ownedDisposables, log, env.envId?.id ?? 'unknown');
+        ownedDisposables.length = 0;
+        log.error(`Failed to set up package watchers for environment ${env.envId?.id ?? 'unknown'}: ${formatError(ex)}`);
+        return new Disposable(() => undefined);
     }
-
-    return Disposable.from(...disposables);
 }
 
 /**
