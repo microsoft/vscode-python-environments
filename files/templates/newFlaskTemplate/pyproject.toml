@@ -1,0 +1,9 @@
+[project]
+name = "project_name"
+version = "1.0.0"
+description = "" # TODO: Add a short description of your Flask app
+authors = [{ name = "Your Name", email = "your@email.com" }] # TODO: Add your name and email
+requires-python = ">=3.9"
+dependencies = [
+    "flask",
+]

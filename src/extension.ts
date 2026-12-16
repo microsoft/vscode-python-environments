@@ -42,6 +42,7 @@ import { getPythonApi, setPythonApi } from './extensionApi';
 import { createManagerReady } from './features/common/managerReady';
 import { AutoFindProjects } from './features/creators/autoFindProjects';
 import { ExistingProjects } from './features/creators/existingProjects';
+import { NewFlaskProject } from './features/creators/newFlaskProject';
 import { NewPackageProject } from './features/creators/newPackageProject';
 import { NewScriptProject } from './features/creators/newScriptProject';
 import type { ProjectCreators } from './features/creators/projectCreators';
@@ -207,6 +208,7 @@ export async function activate(context: ExtensionContext): Promise<PythonEnviron
         projectCreators.registerPythonProjectCreator(new AutoFindProjects(projectManager, envManagers)),
         projectCreators.registerPythonProjectCreator(new NewPackageProject(envManagers, projectManager)),
         projectCreators.registerPythonProjectCreator(new NewScriptProject(projectManager)),
+        projectCreators.registerPythonProjectCreator(new NewFlaskProject(envManagers, projectManager)),
     );
 
     // Silent observer for `.py` files that declare PEP 723 inline
@@ -593,6 +595,9 @@ export async function activate(context: ExtensionContext): Promise<PythonEnviron
                     }
                     if (projectType === 'python-script') {
                         selected = creators.find((c) => c.name === 'newScript');
+                    }
+                    if (projectType === 'python-flask') {
+                        selected = creators.find((c) => c.name === 'newFlask');
                     }
                     if (!selected) {
                         throw new Error(`Project creator for type "${projectType}" not found.`);
