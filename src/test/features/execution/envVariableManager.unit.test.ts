@@ -3,7 +3,7 @@ import fsapi from 'fs-extra';
 import * as os from 'os';
 import * as path from 'path';
 import * as sinon from 'sinon';
-import { Uri } from 'vscode';
+import { RelativePattern, Uri } from 'vscode';
 import * as workspaceApis from '../../../common/workspace.apis';
 import * as envVarUtils from '../../../features/execution/envVarUtils';
 import { PythonEnvVariableManager } from '../../../features/execution/envVariableManager';
@@ -279,6 +279,37 @@ suite('PythonEnvVariableManager.getEnvironmentVariables', () => {
         } finally {
             sub.dispose();
             localMgr.dispose();
+        }
+    });
+
+    test('escapes glob metacharacters in custom python.envFile watcher pattern', () => {
+        const patterns: RelativePattern[] = [];
+        (workspaceApis.getWorkspaceFolders as sinon.SinonStub).returns([
+            { uri: projectUri, name: 'project', index: 0 },
+        ]);
+        const watcherStub = workspaceApis.createFileSystemWatcher as sinon.SinonStub;
+        watcherStub.callsFake((pattern: unknown) => {
+            if (typeof pattern !== 'string') {
+                patterns.push(pattern as RelativePattern);
+            }
+            return {
+                onDidCreate: () => ({ dispose: () => {} }),
+                onDidChange: () => ({ dispose: () => {} }),
+                onDidDelete: () => ({ dispose: () => {} }),
+                dispose: () => {},
+            };
+        });
+
+        for (const [input, expectedPattern] of [
+            ['settings.[dev].env', 'settings.[[]dev[]].env'],
+            ['test*?.{a,b}.env', 'test[*][?].[{]a,b[}].env'],
+        ]) {
+            configuredEnvFile = input;
+            const localMgr = new PythonEnvVariableManager({ get: () => undefined } as unknown as PythonProjectManager);
+            localMgr.dispose();
+            const lastPattern = patterns[patterns.length - 1];
+            assert.ok(lastPattern, `Expected RelativePattern for ${input}`);
+            assert.strictEqual(lastPattern.pattern, expectedPattern);
         }
     });
 });

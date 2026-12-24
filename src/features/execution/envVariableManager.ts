@@ -32,6 +32,13 @@ async function isEnvFile(filePath: string): Promise<boolean> {
     }
 }
 
+/**
+ * Escapes glob metacharacters in a literal path segment using VS Code bracket expressions.
+ */
+function escapeGlobSegment(value: string): string {
+    return value.replace(/[*?[\]{}]/g, '[$&]');
+}
+
 export interface EnvVarManager extends PythonEnvironmentVariablesApi, Disposable {}
 
 export class PythonEnvVariableManager implements EnvVarManager {
@@ -106,7 +113,7 @@ export class PythonEnvVariableManager implements EnvVarManager {
             }
             seenPaths.add(dedupKey);
             const customWatcher = createFileSystemWatcher(
-                new RelativePattern(path.dirname(resolvedPath), path.basename(resolvedPath)),
+                new RelativePattern(path.dirname(resolvedPath), escapeGlobSegment(path.basename(resolvedPath))),
             );
             this.registerWatcher(customWatcher, this.customEnvWatcherDisposables);
         }
