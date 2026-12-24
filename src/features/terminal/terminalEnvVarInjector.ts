@@ -8,6 +8,8 @@ import {
     Disposable,
     EnvironmentVariableScope,
     GlobalEnvironmentVariableCollection,
+    Memento,
+    Uri,
     workspace,
     WorkspaceFolder,
 } from 'vscode';
@@ -18,8 +20,26 @@ import { resolveVariables } from '../../common/utils/internalVariables';
 import { showInformationMessage } from '../../common/window.apis';
 import { getConfiguration, getWorkspaceFile, getWorkspaceFolder } from '../../common/workspace.apis';
 import { EnvVarManager } from '../execution/envVariableManager';
+import { BASH_ENV_KEY, BASH_OLD_ENV_KEY } from './shells/bash/bashConstants';
+import { CMD_ENV_KEY } from './shells/cmd/cmdConstants';
+import { FISH_ENV_KEY, FISH_OLD_ENV_KEY } from './shells/fish/fishConstants';
+import { POWERSHELL_ENV_KEY, POWERSHELL_OLD_ENV_KEY } from './shells/pwsh/pwshConstants';
+import { ZSH_ENV_KEY, ZSH_OLD_ENV_KEY } from './shells/zsh/zshConstants';
 
 export const ENV_FILE_NOTIFICATION_DONT_SHOW_KEY = 'python-envs:terminal:ENV_FILE_NOTIFICATION_DONT_SHOW';
+export const ENV_VAR_KEYS_STATE_KEY = 'python-envs:terminal:ENV_VAR_KEYS';
+
+const SHELL_ACTIVATION_ENV_KEYS = new Set<string>([
+    BASH_ENV_KEY,
+    BASH_OLD_ENV_KEY,
+    ZSH_ENV_KEY,
+    ZSH_OLD_ENV_KEY,
+    POWERSHELL_ENV_KEY,
+    POWERSHELL_OLD_ENV_KEY,
+    FISH_ENV_KEY,
+    FISH_OLD_ENV_KEY,
+    CMD_ENV_KEY,
+]);
 
 /**
  * Manages injection of workspace-specific environment variables into VS Code terminals
@@ -29,12 +49,14 @@ export class TerminalEnvVarInjector implements Disposable {
     private disposables: Disposable[] = [];
     // Track which .env variables we've set for each workspace to avoid clearing shell activation variables
     private envVarKeys: Map<string, Set<string>> = new Map();
+    private envVarKeysLoaded = false;
     private refreshGenerations: Map<string, number> = new Map();
     private envFileNotificationShown = false;
 
     constructor(
         private readonly envVarCollection: GlobalEnvironmentVariableCollection,
         private readonly envVarManager: EnvVarManager,
+        private readonly workspaceState?: Memento,
     ) {
         this.initialize();
     }
@@ -104,6 +126,8 @@ export class TerminalEnvVarInjector implements Disposable {
      */
     private async updateEnvironmentVariables(workspaceFolder?: WorkspaceFolder): Promise<void> {
         try {
+            this.ensurePersistedKeysLoaded();
+
             let workspaceUpdates: { folder: WorkspaceFolder; generation: number }[];
             if (workspaceFolder) {
                 workspaceUpdates = [
@@ -117,9 +141,31 @@ export class TerminalEnvVarInjector implements Disposable {
                 );
             } else {
                 // No provided workspace - update all workspaces
+                const workspaceFolders = workspace.workspaceFolders ?? [];
+                const activeWorkspaceKeys = new Set(workspaceFolders.map((folder) => folder.uri.fsPath));
 
-                const workspaceFolders = workspace.workspaceFolders;
-                if (!workspaceFolders || workspaceFolders.length === 0) {
+                // Clean up persisted .env variables for workspace folders that were removed.
+                for (const trackedWorkspaceKey of Array.from(this.envVarKeys.keys())) {
+                    if (!activeWorkspaceKeys.has(trackedWorkspaceKey)) {
+                        try {
+                            const removedScope = this.getEnvironmentVariableCollectionScoped({
+                                workspaceFolder: {
+                                    uri: Uri.file(trackedWorkspaceKey),
+                                    name: path.basename(trackedWorkspaceKey),
+                                    index: 0,
+                                },
+                            });
+                            await this.clearTrackedEnvVariables(removedScope, trackedWorkspaceKey);
+                        } catch (error) {
+                            traceError(
+                                `TerminalEnvVarInjector: Failed clearing removed workspace ${trackedWorkspaceKey}:`,
+                                error,
+                            );
+                        }
+                    }
+                }
+
+                if (workspaceFolders.length === 0) {
                     traceVerbose('TerminalEnvVarInjector: No workspace folders found, skipping env var injection');
                     return;
                 }
@@ -170,13 +216,13 @@ export class TerminalEnvVarInjector implements Disposable {
                     return;
                 }
                 // Clear only the .env variables we previously set, not shell activation variables
-                this.clearTrackedEnvVariables(envVarScope, workspaceKey);
+                await this.clearTrackedEnvVariables(envVarScope, workspaceKey);
                 return;
             }
 
             // Track which .env file is being used for logging
             const resolvedEnvFilePath: string | undefined = envFilePath
-                ? path.resolve(resolveVariables(envFilePath, workspaceUri))
+                ? path.resolve(workspaceUri.fsPath, resolveVariables(envFilePath, workspaceUri))
                 : undefined;
             const defaultEnvFilePath: string = path.join(workspaceUri.fsPath, '.env');
 
@@ -196,12 +242,12 @@ export class TerminalEnvVarInjector implements Disposable {
                     `TerminalEnvVarInjector: No .env file found for workspace: ${workspaceUri.fsPath}, not injecting environment variables.`,
                 );
                 // Clear only the .env variables we previously set, not shell activation variables
-                this.clearTrackedEnvVariables(envVarScope, workspaceKey);
+                await this.clearTrackedEnvVariables(envVarScope, workspaceKey);
                 return;
             }
 
-            // Get previously tracked keys for this workspace
-            const previousKeys = this.envVarKeys.get(workspaceKey) || new Set<string>();
+            // Get previously tracked (or legacy persisted) keys for this workspace
+            const previousKeys = this.getPreviousKeys(envVarScope, workspaceKey);
             const currentKeys = new Set<string>();
 
             // Delete variables that were previously set but are no longer in the .env file.
@@ -209,7 +255,7 @@ export class TerminalEnvVarInjector implements Disposable {
             // they are properly removed from the terminal environment without affecting
             // shell activation variables set by ShellStartupActivationVariablesManager.
             for (const key of previousKeys) {
-                if (!(key in envVars)) {
+                if (!(key in envVars) || envVars[key] === undefined) {
                     envVarScope.delete(key);
                 }
             }
@@ -222,8 +268,9 @@ export class TerminalEnvVarInjector implements Disposable {
                 }
             }
 
-            // Update tracking with current keys
+            // Update tracking with current keys and persist across reloads
             this.envVarKeys.set(workspaceKey, currentKeys);
+            await this.persistEnvVarKeys();
         } catch (error) {
             traceError(
                 `TerminalEnvVarInjector: Error injecting environment variables for workspace ${workspaceUri.fsPath}:`,
@@ -297,16 +344,72 @@ export class TerminalEnvVarInjector implements Disposable {
     /**
      * Clear only the .env variables we've tracked, not shell activation variables.
      */
-    private clearTrackedEnvVariables(
+    private async clearTrackedEnvVariables(
         envVarScope: ReturnType<GlobalEnvironmentVariableCollection['getScoped']>,
         workspaceKey: string,
-    ): void {
-        const trackedKeys = this.envVarKeys.get(workspaceKey);
-        if (trackedKeys) {
-            for (const key of trackedKeys) {
-                envVarScope.delete(key);
-            }
-            this.envVarKeys.delete(workspaceKey);
+    ): Promise<void> {
+        const trackedKeys = this.getPreviousKeys(envVarScope, workspaceKey);
+        for (const key of trackedKeys) {
+            envVarScope.delete(key);
         }
+        if (this.envVarKeys.delete(workspaceKey)) {
+            await this.persistEnvVarKeys();
+        }
+    }
+
+    private ensurePersistedKeysLoaded(): void {
+        if (this.envVarKeysLoaded || !this.workspaceState) {
+            return;
+        }
+        this.envVarKeysLoaded = true;
+        const persisted = this.workspaceState.get<Record<string, string[]>>(ENV_VAR_KEYS_STATE_KEY);
+        if (persisted) {
+            for (const [workspaceKey, keys] of Object.entries(persisted)) {
+                if (Array.isArray(keys)) {
+                    this.envVarKeys.set(workspaceKey, new Set(keys));
+                }
+            }
+        }
+    }
+
+    private async persistEnvVarKeys(): Promise<void> {
+        if (!this.workspaceState) {
+            return;
+        }
+        const serialized: Record<string, string[]> = {};
+        for (const [workspaceKey, keys] of this.envVarKeys.entries()) {
+            if (keys.size > 0) {
+                serialized[workspaceKey] = Array.from(keys);
+            }
+        }
+        try {
+            await this.workspaceState.update(
+                ENV_VAR_KEYS_STATE_KEY,
+                Object.keys(serialized).length > 0 ? serialized : undefined,
+            );
+        } catch (error) {
+            traceError('TerminalEnvVarInjector: Failed to persist tracked environment variable keys:', error);
+        }
+    }
+
+    private getPreviousKeys(
+        envVarScope: ReturnType<GlobalEnvironmentVariableCollection['getScoped']>,
+        workspaceKey: string,
+    ): Set<string> {
+        const tracked = this.envVarKeys.get(workspaceKey);
+        if (tracked) {
+            return new Set(tracked);
+        }
+        // On first run before persisted key state exists, adopt any non-shell-activation
+        // entries already stored in VS Code's persistent collection for this workspace.
+        const discovered = new Set<string>();
+        if (typeof envVarScope?.forEach === 'function') {
+            envVarScope.forEach((variable) => {
+                if (!SHELL_ACTIVATION_ENV_KEYS.has(variable)) {
+                    discovered.add(variable);
+                }
+            });
+        }
+        return discovered;
     }
 }

@@ -214,4 +214,71 @@ suite('PythonEnvVariableManager.getEnvironmentVariables', () => {
             assert.deepStrictEqual(parsedPaths(), []);
         });
     });
+
+    test('falls back to workspace folder .env when pm.get(uri) is undefined', async () => {
+        (workspaceApis.getWorkspaceFolder as sinon.SinonStub).returns({
+            uri: projectUri,
+            name: 'project',
+            index: 0,
+        });
+        const unregisteredPm = {
+            get: () => undefined,
+        } as unknown as PythonProjectManager;
+        const localMgr = new PythonEnvVariableManager(unregisteredPm);
+        stubStat(new Map<string, StatResult>([[projectEnvFile, 'file']]));
+
+        try {
+            const env = await localMgr.getEnvironmentVariables(projectUri, undefined, { BASE: 'base' });
+            assert.deepStrictEqual(parsedPaths(), [pathKey(projectEnvFile)]);
+            assert.strictEqual(env.PROJECT_VAR, 'project');
+        } finally {
+            localMgr.dispose();
+        }
+    });
+
+    test('watches custom python.envFile paths and emits change events', () => {
+        let customChangeListener: ((uri: Uri) => void) | undefined;
+        (workspaceApis.getWorkspaceFolders as sinon.SinonStub).returns([
+            { uri: projectUri, name: 'project', index: 0 },
+        ]);
+        configuredEnvFile = '.env.local';
+        const watcherStub = workspaceApis.createFileSystemWatcher as sinon.SinonStub;
+        watcherStub.callsFake((pattern: unknown) => {
+            if (typeof pattern === 'string') {
+                return {
+                    onDidCreate: () => ({ dispose: () => {} }),
+                    onDidChange: () => ({ dispose: () => {} }),
+                    onDidDelete: () => ({ dispose: () => {} }),
+                    dispose: () => {},
+                };
+            }
+            return {
+                onDidCreate: () => ({ dispose: () => {} }),
+                onDidChange: (cb: (uri: Uri) => void) => {
+                    customChangeListener = cb;
+                    return { dispose: () => {} };
+                },
+                onDidDelete: () => ({ dispose: () => {} }),
+                dispose: () => {},
+            };
+        });
+
+        const localMgr = new PythonEnvVariableManager({ get: () => undefined } as unknown as PythonProjectManager);
+        const events: Uri[] = [];
+        const sub = localMgr.onDidChangeEnvironmentVariables((e) => {
+            if (e.uri) {
+                events.push(e.uri);
+            }
+        });
+        try {
+            assert.ok(customChangeListener, 'Should watch non-.env configured file');
+            const changedUri = Uri.file(path.join(projectRoot, '.env.local'));
+            customChangeListener!(changedUri);
+            assert.strictEqual(events.length, 1);
+            assert.strictEqual(events[0].fsPath, changedUri.fsPath);
+        } finally {
+            sub.dispose();
+            localMgr.dispose();
+        }
+    });
 });

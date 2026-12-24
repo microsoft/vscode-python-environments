@@ -335,7 +335,11 @@ export async function activate(context: ExtensionContext): Promise<PythonEnviron
     );
 
     // Initialize terminal environment variable injection
-    const terminalEnvVarInjector = new TerminalEnvVarInjector(context.environmentVariableCollection, envVarManager);
+    const terminalEnvVarInjector = new TerminalEnvVarInjector(
+        context.environmentVariableCollection,
+        envVarManager,
+        context.workspaceState,
+    );
     context.subscriptions.push(terminalEnvVarInjector);
 
     context.subscriptions.push(

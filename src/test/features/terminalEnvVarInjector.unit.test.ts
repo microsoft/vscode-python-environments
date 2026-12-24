@@ -9,8 +9,11 @@ import * as typeMoq from 'typemoq';
 import {
     ConfigurationTarget,
     Disposable,
+    EnvironmentVariableMutator,
+    EnvironmentVariableScope,
     Event,
     GlobalEnvironmentVariableCollection,
+    Memento,
     Uri,
     WorkspaceConfiguration,
     WorkspaceFolder,
@@ -25,6 +28,7 @@ import * as workspaceApis from '../../common/workspace.apis';
 import { EnvVarManager } from '../../features/execution/envVariableManager';
 import {
     ENV_FILE_NOTIFICATION_DONT_SHOW_KEY,
+    ENV_VAR_KEYS_STATE_KEY,
     TerminalEnvVarInjector,
 } from '../../features/terminal/terminalEnvVarInjector';
 
@@ -32,6 +36,44 @@ interface MockScopedCollection {
     clear: sinon.SinonStub;
     replace: sinon.SinonStub;
     delete: sinon.SinonStub;
+}
+
+function createMapBackedScopedCollection(initial: Record<string, string> = {}) {
+    const entries = new Map<string, EnvironmentVariableMutator>(
+        Object.entries(initial).map(([key, value]) => [key, { value, type: 1 } as EnvironmentVariableMutator]),
+    );
+    return {
+        entries,
+        replace: sinon.spy((variable: string, value: string) => {
+            entries.set(variable, { value, type: 1 } as EnvironmentVariableMutator);
+        }),
+        delete: sinon.spy((variable: string) => {
+            entries.delete(variable);
+        }),
+        clear: sinon.spy(() => {
+            entries.clear();
+        }),
+        get: (variable: string) => entries.get(variable),
+        forEach: (callback: (variable: string, mutator: EnvironmentVariableMutator) => void) => {
+            entries.forEach((mutator, variable) => callback(variable, mutator));
+        },
+    };
+}
+
+function createMockMemento(initial: Record<string, unknown> = {}): Memento {
+    const store = new Map<string, unknown>(Object.entries(initial));
+    return {
+        keys: () => Array.from(store.keys()),
+        get: <T>(key: string, defaultValue?: T): T =>
+            store.has(key) ? (store.get(key) as T) : (defaultValue as T),
+        update: async (key: string, value: unknown): Promise<void> => {
+            if (value === undefined) {
+                store.delete(key);
+            } else {
+                store.set(key, value);
+            }
+        },
+    };
 }
 
 function createMockConfig(settings: { useEnvFile?: boolean; envFilePath?: string }): Partial<WorkspaceConfiguration> {
@@ -643,6 +685,160 @@ suite('TerminalEnvVarInjector', () => {
             await new Promise((resolve) => setTimeout(resolve, 50));
 
             assert.ok(showInfoMessageStub.notCalled, 'Should not show notification when no envFile configured');
+        });
+    });
+
+    suite('Stale terminal environment variable cleanup (#1838)', () => {
+        let configChangeCallback: ((e: { affectsConfiguration(section: string): boolean }) => void) | undefined;
+        let existingFiles: Set<string>;
+        const defaultEnvFile = path.join(testWorkspaceFolder.uri.fsPath, '.env');
+
+        setup(() => {
+            existingFiles = new Set();
+            sinon
+                .stub(fse, 'pathExists')
+                .callsFake(async (filePath) => existingFiles.has(path.resolve(filePath.toString())));
+            Object.defineProperty(workspace, 'onDidChangeConfiguration', {
+                value: (listener: (e: { affectsConfiguration(section: string): boolean }) => void) => {
+                    configChangeCallback = listener;
+                    return new Disposable(() => {});
+                },
+                configurable: true,
+            });
+        });
+
+        test('removes stale .env variables persisted across reload when variables are deleted offline', async () => {
+            const scoped = createMapBackedScopedCollection();
+            const workspaceState = createMockMemento();
+            const collection = {
+                getScoped: (_scope: EnvironmentVariableScope) => scoped,
+                clear: sinon.stub(),
+            } as unknown as GlobalEnvironmentVariableCollection;
+
+            existingFiles.add(defaultEnvFile);
+            getConfigurationStub.returns(createMockConfig({ useEnvFile: true }) as WorkspaceConfiguration);
+
+            let currentVars: Record<string, string> = { STALE_VAR: 'old_value', KEEP_VAR: 'v1' };
+            envVarManager.reset();
+            envVarManager.setup((m) => m.onDidChangeEnvironmentVariables).returns(() => createMockEvent());
+            envVarManager
+                .setup((m) => m.getEnvironmentVariables(typeMoq.It.isAny()))
+                .returns(() => Promise.resolve({ ...currentVars }));
+
+            // Session 1 injects STALE_VAR and KEEP_VAR
+            const session1 = new TerminalEnvVarInjector(collection, envVarManager.object, workspaceState);
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            assert.strictEqual(scoped.entries.get('STALE_VAR')?.value, 'old_value');
+            assert.strictEqual(scoped.entries.get('KEEP_VAR')?.value, 'v1');
+            assert.ok(workspaceState.get<Record<string, string[]>>(ENV_VAR_KEYS_STATE_KEY));
+
+            // Simulate VS Code restart/reload where persisted envVarCollection retained STALE_VAR,
+            // and .env now only contains KEEP_VAR=v2.
+            currentVars = { KEEP_VAR: 'v2' };
+            const session2 = new TerminalEnvVarInjector(collection, envVarManager.object, workspaceState);
+            injector = session2;
+            await new Promise((resolve) => setTimeout(resolve, 50));
+
+            assert.strictEqual(scoped.entries.has('STALE_VAR'), false, 'STALE_VAR should be deleted after reload');
+            assert.strictEqual(scoped.entries.get('KEEP_VAR')?.value, 'v2');
+            void session1;
+        });
+
+        test('clears persisted .env variables across reload when useEnvFile is false while keeping shell activation keys', async () => {
+            const scoped = createMapBackedScopedCollection({
+                VSCODE_PYTHON_ZSH_ACTIVATE: 'source .venv/bin/activate',
+            });
+            const workspaceState = createMockMemento();
+            const collection = {
+                getScoped: (_scope: EnvironmentVariableScope) => scoped,
+                clear: sinon.stub(),
+            } as unknown as GlobalEnvironmentVariableCollection;
+
+            existingFiles.add(defaultEnvFile);
+            getConfigurationStub.returns(createMockConfig({ useEnvFile: true }) as WorkspaceConfiguration);
+            envVarManager.reset();
+            envVarManager.setup((m) => m.onDidChangeEnvironmentVariables).returns(() => createMockEvent());
+            envVarManager
+                .setup((m) => m.getEnvironmentVariables(typeMoq.It.isAny()))
+                .returns(() => Promise.resolve({ STALE_VAR: 'old_value' }));
+
+            // Session 1 injects STALE_VAR
+            new TerminalEnvVarInjector(collection, envVarManager.object, workspaceState);
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            assert.strictEqual(scoped.entries.get('STALE_VAR')?.value, 'old_value');
+
+            // Reload with useEnvFile disabled
+            getConfigurationStub.returns(createMockConfig({ useEnvFile: false }) as WorkspaceConfiguration);
+            injector = new TerminalEnvVarInjector(collection, envVarManager.object, workspaceState);
+            await new Promise((resolve) => setTimeout(resolve, 50));
+
+            assert.strictEqual(scoped.entries.has('STALE_VAR'), false, 'STALE_VAR should be cleared when disabled');
+            assert.strictEqual(
+                scoped.entries.get('VSCODE_PYTHON_ZSH_ACTIVATE')?.value,
+                'source .venv/bin/activate',
+                'Shell activation variable must be preserved',
+            );
+        });
+
+        test('reconciles legacy untracked .env variables in scoped collection without removing shell activation keys', async () => {
+            const scoped = createMapBackedScopedCollection({
+                LEGACY_STALE_VAR: 'stale_db_value',
+                VSCODE_PYTHON_BASH_ACTIVATE: 'source .venv/bin/activate',
+            });
+            const workspaceState = createMockMemento();
+            const collection = {
+                getScoped: (_scope: EnvironmentVariableScope) => scoped,
+                clear: sinon.stub(),
+            } as unknown as GlobalEnvironmentVariableCollection;
+
+            existingFiles.add(defaultEnvFile);
+            getConfigurationStub.returns(createMockConfig({ useEnvFile: true }) as WorkspaceConfiguration);
+            envVarManager.reset();
+            envVarManager.setup((m) => m.onDidChangeEnvironmentVariables).returns(() => createMockEvent());
+            envVarManager
+                .setup((m) => m.getEnvironmentVariables(typeMoq.It.isAny()))
+                .returns(() => Promise.resolve({ FRESH_VAR: 'fresh' }));
+
+            injector = new TerminalEnvVarInjector(collection, envVarManager.object, workspaceState);
+            await new Promise((resolve) => setTimeout(resolve, 50));
+
+            assert.strictEqual(scoped.entries.has('LEGACY_STALE_VAR'), false);
+            assert.strictEqual(scoped.entries.get('FRESH_VAR')?.value, 'fresh');
+            assert.strictEqual(scoped.entries.get('VSCODE_PYTHON_BASH_ACTIVATE')?.value, 'source .venv/bin/activate');
+        });
+
+        test('removes injected variables when python.terminal.useEnvFile is turned off dynamically', async () => {
+            const scoped = createMapBackedScopedCollection({
+                VSCODE_PYTHON_PWSH_ACTIVATE: '& .venv/Scripts/Activate.ps1',
+            });
+            const workspaceState = createMockMemento();
+            const collection = {
+                getScoped: (_scope: EnvironmentVariableScope) => scoped,
+                clear: sinon.stub(),
+            } as unknown as GlobalEnvironmentVariableCollection;
+
+            existingFiles.add(defaultEnvFile);
+            getConfigurationStub.returns(createMockConfig({ useEnvFile: true }) as WorkspaceConfiguration);
+            envVarManager.reset();
+            envVarManager.setup((m) => m.onDidChangeEnvironmentVariables).returns(() => createMockEvent());
+            envVarManager
+                .setup((m) => m.getEnvironmentVariables(typeMoq.It.isAny()))
+                .returns(() => Promise.resolve({ DYNAMIC_VAR: '123' }));
+
+            injector = new TerminalEnvVarInjector(collection, envVarManager.object, workspaceState);
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            assert.strictEqual(scoped.entries.get('DYNAMIC_VAR')?.value, '123');
+
+            getConfigurationStub.returns(createMockConfig({ useEnvFile: false }) as WorkspaceConfiguration);
+            assert.ok(configChangeCallback);
+            configChangeCallback!({
+                affectsConfiguration: (section: string) => section === 'python.terminal.useEnvFile',
+            });
+            await new Promise((resolve) => setTimeout(resolve, 50));
+
+            assert.strictEqual(scoped.entries.has('DYNAMIC_VAR'), false);
+            assert.strictEqual(scoped.entries.get('VSCODE_PYTHON_PWSH_ACTIVATE')?.value, '& .venv/Scripts/Activate.ps1');
+            sinon.assert.notCalled(scoped.clear);
         });
     });
 });
