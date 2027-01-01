@@ -31,6 +31,9 @@ export function updateViewsAndStatus(
     workspaceView.reveal(activeDocument.uri);
     setImmediate(async () => {
         const env = await api.getEnvironment(activeDocument.uri);
+        if (activeTextEditor()?.document !== activeDocument) {
+            return;
+        }
         statusBar.show(env);
         managerView.reveal(env);
     });
